@@ -1,0 +1,152 @@
+/// File types, for showing only one kind of file in the Folders view.
+namespace bdu
+
+pub const TYPE_VIDEO: u64 = 0u64
+pub const TYPE_PICTURE: u64 = 1u64
+pub const TYPE_AUDIO: u64 = 2u64
+pub const TYPE_DOCUMENT: u64 = 3u64
+pub const TYPE_ARCHIVE: u64 = 4u64
+pub const TYPE_OTHER: u64 = 5u64
+pub const TYPE_COUNT: u64 = 6u64
+
+pub fn type_name(t: u64) -> str {
+    if t == TYPE_VIDEO { "videos" } else if t == TYPE_PICTURE { "pictures" } else if t == TYPE_AUDIO { "audio files" }
+    else if t == TYPE_DOCUMENT { "documents" } else if t == TYPE_ARCHIVE { "archives" } else { "other files" }
+}
+
+/// The name of the row standing for a folder's small files of one type.
+pub fn rest_label(count: u64, t: u64) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(40u64)
+    out.push_str("‹"); out.push_u64(count); out.push_str(" smaller ")
+    out.push_str(if t == TYPE_OTHER { "files" } else { type_name(t) }); out.push_str("›")
+    out
+}
+
+priv fn is_video(e: [u8]) -> bool {
+    std.bytes.eq(e, b"mp4") || std.bytes.eq(e, b"mov") || std.bytes.eq(e, b"mkv") || std.bytes.eq(e, b"avi")
+        || std.bytes.eq(e, b"m4v") || std.bytes.eq(e, b"webm") || std.bytes.eq(e, b"wmv") || std.bytes.eq(e, b"flv")
+        || std.bytes.eq(e, b"mpg") || std.bytes.eq(e, b"mpeg") || std.bytes.eq(e, b"m2ts") || std.bytes.eq(e, b"3gp")
+}
+
+priv fn is_picture(e: [u8]) -> bool {
+    std.bytes.eq(e, b"jpg") || std.bytes.eq(e, b"jpeg") || std.bytes.eq(e, b"png") || std.bytes.eq(e, b"heic")
+        || std.bytes.eq(e, b"heif") || std.bytes.eq(e, b"gif") || std.bytes.eq(e, b"webp") || std.bytes.eq(e, b"tif")
+        || std.bytes.eq(e, b"tiff") || std.bytes.eq(e, b"bmp") || std.bytes.eq(e, b"raw") || std.bytes.eq(e, b"cr2")
+        || std.bytes.eq(e, b"cr3") || std.bytes.eq(e, b"nef") || std.bytes.eq(e, b"arw") || std.bytes.eq(e, b"dng")
+        || std.bytes.eq(e, b"psd") || std.bytes.eq(e, b"svg")
+}
+
+priv fn is_audio(e: [u8]) -> bool {
+    std.bytes.eq(e, b"mp3") || std.bytes.eq(e, b"m4a") || std.bytes.eq(e, b"wav") || std.bytes.eq(e, b"flac")
+        || std.bytes.eq(e, b"aac") || std.bytes.eq(e, b"aif") || std.bytes.eq(e, b"aiff") || std.bytes.eq(e, b"ogg")
+        || std.bytes.eq(e, b"opus") || std.bytes.eq(e, b"caf")
+}
+
+priv fn is_document(e: [u8]) -> bool {
+    std.bytes.eq(e, b"pdf") || std.bytes.eq(e, b"doc") || std.bytes.eq(e, b"docx") || std.bytes.eq(e, b"xls")
+        || std.bytes.eq(e, b"xlsx") || std.bytes.eq(e, b"ppt") || std.bytes.eq(e, b"pptx") || std.bytes.eq(e, b"pages")
+        || std.bytes.eq(e, b"numbers") || std.bytes.eq(e, b"key") || std.bytes.eq(e, b"txt") || std.bytes.eq(e, b"md")
+        || std.bytes.eq(e, b"rtf") || std.bytes.eq(e, b"csv") || std.bytes.eq(e, b"epub")
+}
+
+priv fn is_archive(e: [u8]) -> bool {
+    std.bytes.eq(e, b"zip") || std.bytes.eq(e, b"tar") || std.bytes.eq(e, b"gz") || std.bytes.eq(e, b"tgz")
+        || std.bytes.eq(e, b"bz2") || std.bytes.eq(e, b"xz") || std.bytes.eq(e, b"zst") || std.bytes.eq(e, b"7z")
+        || std.bytes.eq(e, b"rar") || std.bytes.eq(e, b"dmg") || std.bytes.eq(e, b"iso") || std.bytes.eq(e, b"pkg")
+        || std.bytes.eq(e, b"xip")
+}
+
+/// A file's type, from the letters after its last dot. No allocation: the scan asks this per file.
+pub fn type_of(leaf: [u8]) -> u64 {
+    let dot: u64 = leaf.len
+    while dot > 0u64 && leaf[dot - 1u64] != '.' {
+        dot -= 1u64
+        if leaf.len - dot > 7u64 { return TYPE_OTHER }
+    }
+    // No dot at all, or only the one that hides the file.
+    if dot <= 1u64 { return TYPE_OTHER }
+    let low: [u8; 8] = [0u8; 8]
+    let n: u64 = leaf.len - dot
+    for i in 0..n { low[i] = std.text.ascii_lower(leaf[dot + i]) }
+    let e: [u8] = low[0u64..n]
+    if is_video(e) { TYPE_VIDEO } else if is_picture(e) { TYPE_PICTURE } else if is_audio(e) { TYPE_AUDIO }
+    else if is_document(e) { TYPE_DOCUMENT } else if is_archive(e) { TYPE_ARCHIVE } else { TYPE_OTHER }
+}
+
+/// The type of a file row, or of a row standing for grouped small files.
+pub fn node_type(tree: Tree, id: NodeId) -> u64 {
+    let name: str = tree.name_of(id)
+    if tree.nodes[id.raw.to_u64()].flags.has(FLAG_REST) {
+        for t in 0..TYPE_OTHER { if name.ends_with(" ${type_name(t)}›") { return t } }
+        return TYPE_OTHER
+    }
+    if !(tree.kind_of(id) is EntryKind.File) { return TYPE_OTHER }
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(name.len)
+    bytes.push_str(name)
+    type_of(bytes.view_of())
+}
+
+/// Every entry below `top`, parents before their children, deleted ones left out.
+priv fn below(tree: Tree, top: NodeId) -> Vec<NodeId> {
+    let out: Vec<NodeId> = [top]
+    let at: u64 = 0u64
+    while at < out.len() {
+        let id: NodeId = out[at]
+        at += 1u64
+        if !tree.is_dir(id) { continue }
+        let dm: DirMeta = tree.dirs[tree.nodes[id.raw.to_u64()].aux.to_u64()]
+        let cs: u64 = dm.child_start.to_u64()
+        for i in cs..(cs + dm.child_len.to_u64()) {
+            let c: NodeId = tree.children[i]
+            if !tree.is_deleted(c) { out.push(c) }
+        }
+    }
+    out
+}
+
+/// How much of each node is files of type `want`: its own size for a file, the sum for a folder.
+pub fn type_weights(tree: Tree, want: u64) -> Vec<u64> {
+    let weight: Vec<u64> = Vec.filled<u64>(tree.nodes.len(), 0u64)
+    let order: Vec<NodeId> = below(tree, ROOT_ID)
+    let k: u64 = order.len()
+    while k > 0u64 {
+        k -= 1u64
+        let id: NodeId = order[k]
+        let i: u64 = id.raw.to_u64()
+        if !tree.is_dir(id) && node_type(tree, id) == want { weight[i] = tree.nodes[i].dsize }
+        if id != ROOT_ID {
+            let up: u64 = tree.nodes[i].parent.raw.to_u64()
+            weight[up] = add_sat(weight[up], weight[i])
+        }
+    }
+    weight
+}
+
+/// The types found below `dir`, largest first.
+pub fn type_totals(tree: Tree, dir: NodeId) -> Vec<KindRow> {
+    let count: [u64; 6] = [0u64; 6]
+    let bytes: [u64; 6] = [0u64; 6]
+    let order: Vec<NodeId> = below(tree, dir)
+    for k in 0..order.len() {
+        let id: NodeId = order[k]
+        if tree.is_dir(id) { continue }
+        let n: Node = tree.nodes[id.raw.to_u64()]
+        let t: u64 = node_type(tree, id)
+        count[t] += if n.flags.has(FLAG_REST) { n.aux.to_u64() } else { 1u64 }
+        bytes[t] = add_sat(bytes[t], n.dsize)
+    }
+    let out: Vec<KindRow> = []
+    for t in 0..TYPE_COUNT { if count[t] > 0u64 { out.push(KindRow { name: type_name(t), count: count[t], bytes: bytes[t] }) } }
+    out.sort_unstable_by(|a: KindRow, b: KindRow| -> std.Ordering { b.bytes.cmp(a.bytes).then(a.name.cmp(b.name)) })
+    out
+}
+
+/// Largest share first (or last), folders before files when the view keeps them apart.
+pub fn sort_by_weight(mut rows: Vec<NodeId>, tree: Tree, weight: [u64], ascending: bool, dirs_first: bool) {
+    rows.sort_unstable_by(|a: NodeId, b: NodeId| -> std.Ordering {
+        if dirs_first && tree.is_dir(a) != tree.is_dir(b) { return if tree.is_dir(a) { std.Ordering.Less } else { std.Ordering.Greater } }
+        let wa: u64 = weight[a.raw.to_u64()]; let wb: u64 = weight[b.raw.to_u64()]
+        let by: std.Ordering = if ascending { wa.cmp(wb) } else { wb.cmp(wa) }
+        by.then(a.raw.cmp(b.raw))
+    })
+}

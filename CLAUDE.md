@@ -1,0 +1,14 @@
+# dt
+
+Terminal disk cleaner for macOS, written in Blood (pre-alpha). See README.md.
+
+## Rules
+- Never move or delete the user's real files while developing. Exercise moves only on throwaway folders (`scripts/e2e.py`).
+- Items only go to the Trash, after a confirmation. Games and Models views stay view-only.
+- `make check` before saying a change works: `blood test` alone does not type-check startup code.
+
+## Blood notes
+- Toolchain pinned at v0.0.19 (`.toolchain/`). Language source for reference: https://github.com/anomalyco/blood (tag v0.0.19). Read it before assuming how something works.
+- Spotlight `MDItem` calls: main thread only.
+- Folder dates are noisy (Finder and tools rewrite them). Project age uses file dates.
+- `apply_packed_span` applies a folder's own time only when `own.has_own`.

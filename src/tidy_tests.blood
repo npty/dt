@@ -1,0 +1,765 @@
+/// Cleanup rules, finder, confirmations, and real moves inside temporary folders.
+namespace bdu
+
+priv const HOME: str = "/Users/me"
+
+test "ordinary files and rebuildable folders may be trashed" {
+    for p in ["Downloads/old.dmg", "code/app/node_modules", "code/app/.venv", "code/app/.next",
+        "Library/Caches/com.x", "Movies/clip.mov", ".npm/_cacache/ab"] {
+        assert trash_refusal(HOME, "$HOME/$p").is_none()
+    }
+}
+
+test "dangerous paths are refused, whatever their capitals" {
+    for p in ["Documents", "documents", "Library", "LIBRARY", "Library/Caches", "Library/Keychains/login.keychain-db",
+        "library/Keychains/x", "Library/Application Support/App", ".ssh/id_ed25519", "code/app/.git",
+        "code/app/.GIT/config", "Pictures/P.PhotosLibrary", "Pictures/P.photoslibrary/originals/a.jpg",
+        "Applications/X.app/Contents/x", "Downloads/../.ssh/key", "Downloads//x", "Library/Caches/../Keychains",
+        "Library/Caches/.ssh", ".Trash/old", "Applications/Some Tool/lib/core", "x/Qt.framework/Versions/A/Qt", ".config/thing", "code/.venv/lib", "bad\u{FFFD}name"] {
+        assert trash_refusal(HOME, "$HOME/$p").is_some()
+    }
+    assert trash_refusal(HOME, HOME).is_some()
+    assert trash_refusal(HOME, "/etc/hosts").is_some()
+    assert trash_refusal(HOME, "/Users/meddle/x").is_some()
+}
+
+test "only a whole app sitting in the Applications folder may leave it" {
+    assert app_refusal("/Applications", "/Applications/Big.app").is_none()
+    for p in ["/Applications", "/Applications/Big.app/Contents", "/Applications/Utilities", "/Applications/Safari.app",
+        "/Applications/../Users/me/x.app", "/System/Applications/Mail.app"] {
+        assert app_refusal("/Applications", p).is_some()
+    }
+}
+
+test "no random path with a dot-dot or keys gets through" {
+    let atoms = ["..", "Library", "Caches", ".ssh", "Downloads", "a", ".git", "", "X.app", "."]
+    verify.property(seed: 7, trials: 5000) { mut t =>
+        let path = HOME.clone()
+        let dots = false
+        for _ in 0..1 + t.pick(6) {
+            let atom = atoms[t.pick(atoms.len())]
+            if atom == ".." { dots = true }
+            path.push("/")
+            path.push(atom)
+        }
+        let allowed = trash_refusal(HOME, path).is_none()
+        !(allowed && (dots || path.contains("/.ssh") || path.contains("/.git")))
+    }
+}
+
+test "a recent open date hides an item, an old or missing one keeps it" {
+    let day: i64 = 86400i64
+    assert unused_reason(0i64, .Some(999i64 * day), 1000i64 * day, 180i64 * day).is_none()
+    assert unused_reason(0i64, .Some(100i64 * day), 1000i64 * day, 180i64 * day) == .Some("last used 900d ago")
+    let now: i64 = 20000i64 * day
+    let half: i64 = 180i64 * day
+    assert unused_reason(now - 10i64 * day, .None, now, half).is_none()
+    assert unused_reason(now - 900i64 * day, .None, now, half) == .Some("unchanged 900d")
+    assert unused_reason(315532800i64, .None, now, half) == .Some("no dates recorded")
+    assert app_unused_reason(.None, .Some(now - 81i64 * day), now, half) == .Some("unopened, added 81d ago")
+    assert app_unused_reason(.None, .Some(now - 5i64 * day), now, half).is_none()
+    assert app_unused_reason(.Some(now - 10i64 * day), .Some(now - 900i64 * day), now, half).is_none()
+}
+
+/// A home folder with one of each kind of thing, plus things that must never be offered.
+priv fn build_home(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let blob: str = "x".repeat(8192u64)
+    for d in ["web/node_modules/pkg", "web/.git", "plain/node_modules", "Library/Caches/com.demo", "Library/Caches/com.apple.demo",
+        "Library/Application Support/App", "Downloads", ".vscode/ext/node_modules", "Movies", ".ssh", ".Trash"] {
+        std.sys.Fs.make_dir_all("$root/$d")?
+    }
+    std.sys.write_text("$root/web/package.json", "{}")?
+    std.sys.write_text("$root/.vscode/ext/package.json", "{}")?
+    for f in ["web/node_modules/pkg/i.js", "web/.git/obj", "plain/node_modules/a.js", "Library/Caches/com.demo/c.bin",
+        "Library/Caches/com.apple.demo/d.bin",
+        "Library/Application Support/App/data.bin", "Downloads/setup.dmg", "Downloads/notes.txt",
+        ".vscode/ext/node_modules/e.js", "Movies/film.mov", ".ssh/id_rsa"] {
+        std.sys.write_text("$root/$f", blob)?
+    }
+}
+
+priv fn scan_now(root: str) -> Tree needs { std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } {
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(root.len)
+    raw.push_str(root)
+    let (tree, sc) = Scanner.start_bytes(raw.view_of(), ScanOpts.default())
+    sc.scan_all(mut tree)
+    tree.finalize_hardlinks()
+    tree
+}
+
+/// Everything counts as old, and any size counts.
+priv fn later() -> (i64, Limits) needs { std.sys.Clock } {
+    (std.time.wall_ns() / 1_000_000_000i64 + 400i64 * 86400i64,
+     Limits { junk_min: 1u64, big_min: 8000u64, old_secs: 180i64 * 86400i64, installer_secs: 30i64 * 86400i64 })
+}
+
+priv fn names_of(root: str, items: [Junk]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..items.len { out.push(items[i].path[root.len + 1u64..items[i].path.len].clone()) }
+    out.sort()
+    out
+}
+
+test "the finder offers rebuildable and stale things only" {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("tidy-find")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        build_home(root)?
+        let tree = scan_now(root)
+        let (now, lim) = later()
+        let Found { junk, big } = find_junk(tree, root, now, lim)
+        assert names_of(root, junk.view_of()) == ["Downloads/setup.dmg", "Library/Caches/com.demo", "web/node_modules"]
+        assert names_of(root, big.view_of()) == ["Downloads/notes.txt", "Movies/film.mov", "plain/node_modules/a.js"]
+        // Nothing is stale today, so nothing big or installer-like shows.
+        let today = now - 400i64 * 86400i64
+        let Found { junk: fresh_junk, big: fresh_big } = find_junk(tree, root, today, lim)
+        assert names_of(root, fresh_junk.view_of()) == ["Library/Caches/com.demo", "web/node_modules"]
+        assert fresh_big.len() == 0u64
+    }
+}
+
+priv fn press(ch: u32) -> terminal.Event { terminal.Event.Key { code: ch, mods: 0u8, kind: terminal.KEY_PRESS } }
+
+test "nothing moves without marking and confirming, and a git project asks twice" {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("tidy-keys")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        build_home(root)?
+        let tree = scan_now(root)
+        let (now, lim) = later()
+        let c = Cleaner.new(find_junk(tree, root, now, lim), [])
+        c.set_terminal(100u64, 30u64)
+        let br = BrowserState.new(BrowserOpts { apparent: false, si: false, read_only: false })
+        br.set_terminal(100u64, 30u64)
+        br.refresh(tree)
+
+        assert c.on_event(mut br, tree, press('d')) == Act.None && c.ask == Ask.None
+        assert c.status == "nothing marked: press space on a row first"
+
+        let _ = c.on_event(mut br, tree, press(' '))
+        let _ = c.on_event(mut br, tree, press('d'))
+        assert c.ask == Ask.Move && c.picks.len() == 1u64
+        assert c.on_event(mut br, tree, press('n')) == Act.None && c.ask == Ask.None && c.picks.len() == 0u64
+
+        // Folders view: the `web` project holds `.git`, so one `y` is not enough.
+        let _ = c.on_event(mut br, tree, press('4'))
+        br.pending_anchor_name = "web"
+        br.refresh(tree)
+        let _ = c.on_event(mut br, tree, press('d'))
+        assert c.ask == Ask.Move && c.picks[0].has_git
+        assert c.on_event(mut br, tree, press('y')) == Act.None && c.ask == Ask.Git
+        assert c.on_event(mut br, tree, press('y')) == Act.None && c.ask == Ask.None
+        let _ = c.on_event(mut br, tree, press('d'))
+        let _ = c.on_event(mut br, tree, press('y'))
+        assert c.on_event(mut br, tree, press('Y')) == Act.Move
+
+        // A window too small to show the question never asks it.
+        c.picks = []
+        c.set_terminal(40u64, 10u64)
+        let _ = c.on_event(mut br, tree, press('d'))
+        assert c.ask == Ask.None
+    }
+}
+
+test "a move goes to the bin, never overwrites, and comes back" {
+    provide { std.sys.Host, std.os.Libc, TidyRename } {
+        let tmp = std.r#test.TempDir.with_prefix("tidy-move")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        std.sys.Fs.make_dir_all("$root/home/Downloads")?
+        std.sys.Fs.make_dir_all("$root/home/.ssh")?
+        std.sys.Fs.make_dir_all("$root/bin")?
+        std.sys.Fs.make_dir_all("$root/apps/Old.app")?
+        std.sys.write_text("$root/bin/a.dmg", "already there")?
+        std.sys.write_text("$root/home/Downloads/a.dmg", "new one")?
+        std.sys.write_text("$root/home/.ssh/key", "k")?
+        std.os.symlink("../.ssh", "$root/home/Downloads/link")?
+        let places = Places { home: "$root/home", apps: "$root/apps", bin: "$root/bin" }
+
+        let .Ok(moved) = discard(places, "$root/home/Downloads/a.dmg") else { assert false; return }
+        assert moved.to == "$root/bin/a.dmg 1"
+        assert std.sys.Fs.exists("$root/bin/a.dmg 1")? && !std.sys.Fs.exists("$root/home/Downloads/a.dmg")?
+        assert restore(moved)
+        assert std.sys.Fs.exists("$root/home/Downloads/a.dmg")? && std.sys.Fs.exists("$root/bin/a.dmg")?
+
+        // Through a symlinked folder the rules see an ordinary path; macOS refuses the move.
+        assert discard(places, "$root/home/Downloads/link/key") is .Err(_)
+        assert discard(places, "$root/home/.ssh/key") is .Err(_)
+        assert std.sys.Fs.exists("$root/home/.ssh/key")?
+
+        let .Ok(app) = discard(places, "$root/apps/Old.app") else { assert false; return }
+        assert std.sys.Fs.exists("$root/bin/Old.app")?
+        assert restore(app)
+    }
+}
+
+test "painting every view and dialog at small and large sizes stays inside the grid" {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("tidy-paint")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        build_home(root)?
+        let tree = scan_now(root)
+        let (now, lim) = later()
+        let c = Cleaner.new(find_junk(tree, root, now, lim), [])
+        let br = BrowserState.new(BrowserOpts { apparent: false, si: false, read_only: false })
+        let scratch = std.bytes.Bytes.with_capacity(512u64)
+        let stats = ScanStats { files: 1u64, symlinks: 0u64, dirs: 1u64, errors: 0u64, excluded: 0u64, elapsed_ms: 1u64, done: true }
+        for size in [(30u64, 4u64), (40u64, 5u64), (60u64, 16u64), (200u64, 60u64)] {
+            let (cols, rows) = size
+            let g = terminal.new_grid(cols, rows)
+            c.set_terminal(cols, rows)
+            br.set_terminal(cols, rows)
+            br.refresh(tree)
+            let pressed: Vec<u32> = ['1', 'f', 'j', terminal.KEY_ENTER, '2', '3', '4', '5', '6', '7', '?']
+            for key in pressed {
+                let _ = c.on_event(mut br, tree, press(key))
+                paint_cleaner(mut g, c, tree, br, stats, root, mut scratch)
+            }
+            let _ = c.on_event(mut br, tree, press('n'))
+        }
+        assert keep_tail("abcdefgh", 5u64) == "…efgh"
+        assert keep_tail("สวัสดีชาวโลก", 6u64).str_width() <= 6u64
+    }
+}
+
+/// Every folder's size and item count, by path.
+priv fn folder_totals(tree: Tree) -> Vec<str> {
+    let out: Vec<str> = []
+    for d in 0..tree.dirs.len() {
+        let id: NodeId = tree.dirs[d].node
+        out.push("${tree.path_of(id)} ${tree.bytes_of(id, false)} ${tree.bytes_of(id, true)} ${tree.items_of(id)}")
+    }
+    out.sort()
+    out
+}
+
+test "folding small files keeps every total, count and list the same" {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("tidy-slim")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        build_home(root)?
+        for i in 0..40 {
+            std.sys.Fs.make_dir_all("$root/many/d$i")?
+            for f in 0..25 { std.sys.write_text("$root/many/d$i/f$f", "x")? }
+        }
+        std.sys.write_text("$root/Downloads/big.iso", "y".repeat(40000u64))?
+        std.os.symlink("notes.txt", "$root/Downloads/shortcut")?
+        let full = scan_now(root)
+        let .Ok(pair) = slim_scan(root, 20000u64) else { assert false; return }
+        let (slim, stats) = pair
+
+        assert folder_totals(slim) == folder_totals(full)
+        assert slim.file_count == full.file_count && slim.symlink_count == full.symlink_count
+        assert slim.dir_count == full.dir_count && stats.files == full.file_count
+        assert slim.nodes.len() + 900u64 < full.nodes.len()
+
+        let (now, lim) = later()
+        let big_lim = Limits { junk_min: 20000u64, big_min: 30000u64, old_secs: lim.old_secs, installer_secs: lim.installer_secs }
+        let Found { junk: fj, big: fb } = find_junk(full, root, now, big_lim)
+        let Found { junk: sj, big: sb } = find_junk(slim, root, now, big_lim)
+        assert names_of(root, sj.view_of()) == names_of(root, fj.view_of())
+        assert names_of(root, sb.view_of()) == names_of(root, fb.view_of())
+        assert names_of(root, sj.view_of()).len() > 0u64
+
+        // The grouped row cannot be sent to the Trash.
+        let c = Cleaner.new(Found { junk: [], big: [] }, [])
+        c.set_terminal(100u64, 30u64)
+        let br = BrowserState.new(BrowserOpts { apparent: false, si: false, read_only: false })
+        br.set_terminal(100u64, 30u64)
+        br.refresh(slim)
+        let _ = c.on_event(mut br, slim, press('4'))
+        br.pending_anchor_name = "many"
+        br.refresh(slim)
+        let _ = c.on_event(mut br, slim, press(terminal.KEY_ENTER))
+        br.pending_anchor_name = "d0"
+        br.refresh(slim)
+        let _ = c.on_event(mut br, slim, press(terminal.KEY_ENTER))
+        br.pending_anchor_name = "‹25 smaller files›"
+        br.refresh(slim)
+        let _ = c.on_event(mut br, slim, press('d'))
+        assert c.ask == Ask.None && c.picks.len() == 0u64
+        assert c.status.starts_with("grouped small files")
+    }
+}
+
+test "a game record is read, and non-games and junk are ignored" {
+    let text: str = "\"AppState\"\n{\n\t\"appid\"\t\t\"42\"\n\t\"name\"\t\t\"The \\\"Best\\\" Game\"\n\t\"SizeOnDisk\"\t\t\"5000\"\n\t\"LastPlayed\"\t\t\"86400\"\n}\n"
+    let .Some(game) = game_of(text, "/Users/me/Library/Application Support/Steam/steamapps/appmanifest_42.acf", 864000i64) else { assert false; return }
+    assert game.name == "The \"Best\" Game" && game.bytes == 5000u64 && game.days_ago == .Some(9i64) && game.place == "Mac Steam"
+    assert uninstall_hint(game).starts_with("uninstall in Steam:") && uninstall_hint(game).str_width() < 79u64
+    assert library_of("/Users/me/Library/Application Support/CrossOver/Bottles/Win/drive_c/x") == "CrossOver · Win"
+    assert game_of("\"appid\" \"228980\"\n\"name\" \"Steamworks\"", "/x", 1i64).is_none()
+    assert game_of("not a record", "/x", 1i64).is_none()
+    assert played_text(.None) == "no record" && played_text(.Some(0i64)) == "today"
+}
+
+test "games are found in every library even when small files are folded, and cannot be trashed" {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("tidy-games")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let mac: str = "$root/Library/Application Support/Steam/steamapps"
+        let win: str = "$root/Library/Application Support/CrossOver/Bottles/Win/drive_c/Program Files (x86)/Steam/steamapps"
+        std.sys.Fs.make_dir_all(mac)?
+        std.sys.Fs.make_dir_all(win)?
+        std.sys.Fs.make_dir_all("$root/elsewhere")?
+        std.sys.write_text("$mac/appmanifest_1.acf", "\"appid\" \"1\"\n\"name\" \"Small\"\n\"SizeOnDisk\" \"10\"")?
+        std.sys.write_text("$win/appmanifest_2.acf", "\"appid\" \"2\"\n\"name\" \"Huge\"\n\"SizeOnDisk\" \"900\"")?
+        std.sys.write_text("$root/elsewhere/appmanifest_3.acf", "\"appid\" \"3\"\n\"name\" \"Not in a library\"")?
+        let .Ok(pair) = slim_scan(root, 1_000_000u64) else { assert false; return }
+        let (tree, _) = pair
+        let games = find_games(tree, 1000i64)
+        assert games.len() == 2u64
+        assert games[0].name == "Huge" && games[0].place == "CrossOver · Win"
+        assert games[1].name == "Small" && games[1].place == "Mac Steam"
+
+        let c = Cleaner.new(Found { junk: [], big: [] }, [])
+        c.games = move games
+        c.set_terminal(100u64, 30u64)
+        let br = BrowserState.new(BrowserOpts { apparent: false, si: false, read_only: false })
+        br.set_terminal(100u64, 30u64)
+        br.refresh(tree)
+        let _ = c.on_event(mut br, tree, press('5'))
+        for key in [press(' '), press('d'), press(terminal.KEY_ENTER)] {
+            assert c.on_event(mut br, tree, key) == Act.None && c.ask == Ask.None && c.picks.len() == 0u64
+            assert c.status.starts_with("uninstall in CrossOver's Steam")
+        }
+        let _ = c.on_event(mut br, tree, press('j'))
+        let _ = c.on_event(mut br, tree, press('d'))
+        assert c.status.starts_with("uninstall in Steam:")
+        let g = terminal.new_grid(100u64, 30u64)
+        let stats = ScanStats { files: 3u64, symlinks: 0u64, dirs: 1u64, errors: 0u64, excluded: 0u64, elapsed_ms: 1u64, done: true }
+        let scratch = std.bytes.Bytes.with_capacity(512u64)
+        paint_cleaner(mut g, c, tree, br, stats, root, mut scratch)
+    }
+}
+
+test "the progress line is grouped, redraws in place and restores wrapping" {
+    assert grouped(0u64) == "0" && grouped(999u64) == "999" && grouped(1000u64) == "1,000"
+    assert grouped(2034233u64) == "2,034,233"
+    let frame = progress_line("Scanning", 12u64, 1500u64, 20u64, 1_073_741_824u64, 4250u64)
+    let text: str = bytes_to_str_lossy(frame, 0u64, frame.len())
+    assert text.starts_with("\r\u{1b}[2K\u{1b}[?7l") && text.ends_with("\u{1b}[?7h") && !text.contains("\n")
+    assert text.contains("⠹") && text.contains("1,500") && text.contains("20 folders") && text.contains("1.0 GiB") && text.contains("4.2s")
+    let done = finished_line("Scanning", 1u64, 1u64, 0u64, 0u64)
+    assert bytes_to_str_lossy(done, 0u64, done.len()).ends_with("\n")
+}
+
+test "watching a scan gives the same result as scanning quietly" {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("tidy-watch")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        build_home(root)?
+        let .Ok(quiet) = slim_scan(root, 0u64) else { assert false; return }
+        let .Ok(shown) = watched_scan(root, 0u64, "Scanning") else { assert false; return }
+        let (a, _) = quiet
+        let (b, stats) = shown
+        assert folder_totals(a) == folder_totals(b) && stats.done
+        assert watched_scan("$root/missing", 0u64, "Scanning") is .Err(_)
+    }
+}
+
+priv fn item(path: str, bytes: u64) -> Junk {
+    Junk { node: NodeId { raw: 0u32 }, path: path.clone(), bytes, mtime: 5i64, why: "npm packages", has_git: true }
+}
+
+test "saved lists come back whole, without moved items, and only for the same folders" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tidy-cache")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let home = std.sys.Fs.resolve(tmp.path())?
+        let places = Places { home: home.clone(), apps: "$home/apps", bin: "$home/.Trash" }
+        let c = Cleaner.new(Found { junk: [item("$home/a b\nc", 7u64), item("$home/moved", 9u64)], big: [item("$home/film", 3u64)] }, [item("$home/apps/X.app", 2u64)])
+        c.junk[1u64].gone = true
+        c.junk[0u64].marked = true
+        c.games = [Game { name: "G", bytes: 11u64, days_ago: .Some(2i64), place: "Mac Steam" }, Game { name: "H", bytes: 1u64, days_ago: .None, place: "Mac Steam" }]
+        assert load_lists(places, home, 100i64).is_none()
+        save_lists(places, home, c, 1234u64, 1000i64)?
+        let .Some(back) = load_lists(places, home, 1000i64 + 2i64 * 86400i64) else { assert false; return }
+        assert back.junk.len() == 1u64 && back.big.len() == 1u64 && back.apps.len() == 1u64 && back.games.len() == 2u64
+        assert back.junk[0u64].path == "$home/a b\nc" && back.junk[0u64].bytes == 7u64 && back.junk[0u64].has_git
+        assert back.junk[0u64].why == "npm packages" && !back.junk[0u64].marked
+        assert back.games[0u64].days_ago == .Some(4i64) && back.games[1u64].days_ago.is_none()
+        let .Some(cached) = back.cached else { assert false; return }
+        assert cached.total == 1234u64 && cached.root == home && cached.age == 172800i64
+        assert load_lists(places, "$home/other", 1000i64).is_none()
+        assert load_lists(Places { home: home.clone(), apps: "$home/else", bin: "$home/.Trash" }, home, 1000i64).is_none()
+
+        // A file cut short is ignored altogether.
+        let file = cache_file(home, home)
+        let whole = std.sys.Fs.read_text(file)?
+        std.sys.write_text(file, whole[0u64..whole.len - 20u64])?
+        assert load_lists(places, home, 1000i64).is_none()
+        assert age_text(5i64) == "just now" && age_text(300i64) == "5 min ago" && age_text(7200i64) == "2 h ago" && age_text(172800i64) == "2 d ago"
+    }
+}
+
+test "saved lists can be browsed but nothing can be marked or moved from them" {
+    let c = Cleaner.new(Found { junk: [item("/h/one", 7u64), item("/h/two", 3u64)], big: [] }, [])
+    c.set_terminal(100u64, 30u64)
+    c.cached = .Some(Cached { root: "/h", total: 10u64, age: 60i64 })
+    for key in [press(' '), press('d'), press('u'), press('r'), press('y'), press('Y'), press(terminal.KEY_ENTER)] {
+        assert c.on_preview_event(key) == Act.None && c.ask == Ask.None && c.picks.len() == 0u64
+        assert !c.junk[0u64].marked && !c.junk[1u64].marked && c.status.starts_with("view only")
+    }
+    assert c.on_preview_event(press('j')) == Act.None && c.cursor == 1u64
+    let fresh = Cleaner.new(Found { junk: [item("/h/new", 9u64), item("/h/one", 7u64), item("/h/two", 3u64)], big: [] }, [])
+    fresh.resume(c)
+    assert fresh.tab == Tab.Cleanable && fresh.cursor == 2u64 && fresh.cached.is_none()
+    let _ = c.on_preview_event(press('5'))
+    assert c.tab == Tab.Games
+    assert c.on_preview_event(press('q')) == Act.Quit
+
+    for size in [(40u64, 5u64), (60u64, 16u64), (80u64, 24u64), (140u64, 40u64)] {
+        let (cols, rows) = size
+        for tab in [Tab.Cleanable, Tab.Folders, Tab.Games] {
+            c.tab = tab
+            c.set_terminal(cols, rows)
+            let g = terminal.new_grid(cols, rows)
+            paint_preview(mut g, c, "/h", 3u64, 1_234_567u64)
+        }
+    }
+}
+
+test "a cancelled scan stops and says so" {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("tidy-cancel")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        build_home(root)?
+        let plan = scan_plan()
+        let prog = SlowProgress.new(plan.workers, std.perf.now_ns(), SLOW_SCAN_INTERVAL_NS, false)
+        SlowProgress.cancel(prog)
+        let out = walk_all(root, 0u64, plan, prog)
+        SlowProgress.close(move prog)
+        assert out is .Err(_)
+    }
+}
+
+test "one type can be picked, and moving never takes rows the filter hides" {
+    let cargo = Junk { node: NodeId { raw: 0u32 }, path: "/h/rs/target", bytes: 20u64, mtime: 5i64, why: "Rust build", has_git: false }
+    let c = Cleaner.new(Found { junk: [cargo, item("/h/a/node_modules", 7u64), item("/h/b/node_modules", 3u64)], big: [] }, [])
+    c.set_terminal(100u64, 30u64)
+    let br = BrowserState.new(BrowserOpts { apparent: false, si: false, read_only: false })
+    let tree: Tree = Tree.new("/h", "h", 0u64, 0u64, 0u64, 0i64)
+    let kinds = c.kinds()
+    assert kinds.len() == 2u64 && kinds[0u64].name == "Rust build" && kinds[1u64].name == "npm packages"
+    assert kinds[1u64].count == 2u64 && kinds[1u64].bytes == 10u64
+
+    // Mark the Rust row, then narrow to npm: the mark stays but `d` cannot reach it.
+    let _ = c.on_event(mut br, tree, press(' '))
+    let _ = c.on_event(mut br, tree, press('f'))
+    assert c.ask == Ask.Kind && c.pick_at == 0u64
+    for key in [press('j'), press('j'), press('j'), press(terminal.KEY_ENTER)] { let _ = c.on_event(mut br, tree, key) }
+    assert c.ask == Ask.None && c.kind == "npm packages" && c.shown().len() == 2u64 && c.cursor == 0u64
+    let _ = c.on_event(mut br, tree, press('d'))
+    assert c.ask == Ask.None && c.picks.len() == 0u64 && c.junk[0u64].marked
+    let _ = c.on_event(mut br, tree, press(' '))
+    let _ = c.on_event(mut br, tree, press('d'))
+    assert c.ask == Ask.Move && c.picks.len() == 1u64 && c.picks[0u64].path == "/h/a/node_modules"
+    let _ = c.on_event(mut br, tree, press('n'))
+
+    // Esc drops the filter first, and quits only after that.
+    assert c.on_event(mut br, tree, press(terminal.KEY_ESCAPE)) == Act.None && c.kind == "" && c.shown().len() == 3u64
+    assert c.on_event(mut br, tree, press(terminal.KEY_ESCAPE)) == Act.Quit
+
+    // Picking works on saved lists too, and survives the refresh.
+    c.cached = .Some(Cached { root: "/h", total: 30u64, age: 60i64 })
+    for key in [press('f'), press('j'), press('j'), press(terminal.KEY_ENTER)] { assert c.on_preview_event(key) == Act.None }
+    assert c.kind == "npm packages"
+    let fresh = Cleaner.new(Found { junk: [item("/h/b/node_modules", 3u64)], big: [] }, [])
+    fresh.resume(c)
+    assert fresh.kind == "npm packages" && fresh.shown().len() == 1u64
+    let gone = Cleaner.new(Found { junk: [], big: [] }, [])
+    gone.resume(c)
+    assert gone.kind == ""
+
+    for size in [(40u64, 5u64), (60u64, 16u64), (80u64, 24u64), (140u64, 40u64)] {
+        let (cols, rows) = size
+        c.set_terminal(cols, rows)
+        c.ask = Ask.Kind
+        let g = terminal.new_grid(cols, rows)
+        paint_preview(mut g, c, "/h", 1u64, 5u64)
+    }
+}
+
+test "file types are told apart by their ending" {
+    assert type_of(b"a.MP4") == TYPE_VIDEO && type_of(b"x.y.heic") == TYPE_PICTURE && type_of(b"s.flac") == TYPE_AUDIO
+    assert type_of(b"cv.pdf") == TYPE_DOCUMENT && type_of(b"b.tar.gz") == TYPE_ARCHIVE && type_of(b"App.dmg") == TYPE_ARCHIVE
+    for other in ["mp4", ".zip", "main.ts", "a.", "", "file.averylongending", "lib.rlib"] {
+        let bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+        bytes.push_str(other)
+        assert type_of(bytes.view_of()) == TYPE_OTHER
+    }
+}
+
+test "the Folders view can show one file type, grouped small files included, and never moves a whole folder that way" {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("tidy-types")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        std.sys.Fs.make_dir_all("$root/trip/day1")?
+        std.sys.Fs.make_dir_all("$root/code")?
+        std.sys.write_text("$root/trip/day1/film.mp4", "v".repeat(60000u64))?
+        std.sys.write_text("$root/trip/day1/tiny.mov", "v")?
+        std.sys.write_text("$root/trip/day1/a.jpg", "p")?
+        std.sys.write_text("$root/trip/day1/b.png", "p")?
+        std.sys.write_text("$root/trip/notes.txt", "d")?
+        std.sys.write_text("$root/code/main.rs", "c")?
+
+        let full = scan_now(root)
+        let .Ok(pair) = slim_scan(root, 20000u64) else { assert false; return }
+        let (slim, _) = pair
+        // Grouping must not change what each type adds up to, nor how many files it counts.
+        for t in 0..TYPE_COUNT {
+            assert type_weights(slim, t)[0u64] == type_weights(full, t)[0u64]
+        }
+        let a = type_totals(slim, ROOT_ID); let b = type_totals(full, ROOT_ID)
+        assert a.len() == b.len() && a.len() == 4u64
+        for i in 0..a.len() { assert a[i].name == b[i].name && a[i].count == b[i].count && a[i].bytes == b[i].bytes }
+
+        let c = Cleaner.new(Found { junk: [], big: [] }, [])
+        c.set_terminal(100u64, 30u64)
+        let br = BrowserState.new(BrowserOpts { apparent: false, si: false, read_only: false })
+        br.set_terminal(100u64, 30u64)
+        br.refresh(slim)
+        let _ = c.on_event(mut br, slim, press('4'))
+        assert br.rows.len() == 2u64
+
+        let _ = c.on_event(mut br, slim, press('f'))
+        assert c.ask == Ask.FileType && c.types.len() == 4u64 && c.types[0u64].name == "videos" && c.types[0u64].count == 2u64
+        let _ = c.on_event(mut br, slim, press('j'))
+        let _ = c.on_event(mut br, slim, press(terminal.KEY_ENTER))
+        assert c.ask == Ask.None && br.only_name == "videos" && br.rows.len() == 1u64 && slim.name_of(br.rows[0u64]) == "trip"
+
+        // A filtered folder cannot be moved: its other files are out of sight.
+        br.pending_anchor_name = "trip"
+        br.refresh(slim)
+        let _ = c.on_event(mut br, slim, press('d'))
+        assert c.ask == Ask.None && c.picks.len() == 0u64 && c.status.starts_with("this folder holds more than videos")
+
+        let _ = c.on_event(mut br, slim, press(terminal.KEY_ENTER))
+        br.pending_anchor_name = "day1"
+        br.refresh(slim)
+        let _ = c.on_event(mut br, slim, press(terminal.KEY_ENTER))
+        // The big video by name, the small one in its group; no pictures.
+        assert br.rows.len() == 2u64 && slim.name_of(br.rows[0u64]) == "film.mp4" && slim.name_of(br.rows[1u64]) == "‹1 smaller videos›"
+        br.pending_anchor_name = "film.mp4"
+        br.refresh(slim)
+        let _ = c.on_event(mut br, slim, press('d'))
+        assert c.ask == Ask.Move && c.picks.len() == 1u64 && c.picks[0u64].path == "$root/trip/day1/film.mp4"
+        let _ = c.on_event(mut br, slim, press('n'))
+
+        // Esc shows everything again, and quits only after that.
+        assert c.on_event(mut br, slim, press(terminal.KEY_ESCAPE)) == Act.None && br.only.len() == 0u64
+        assert br.rows.len() > 2u64
+        assert c.on_event(mut br, slim, press(terminal.KEY_ESCAPE)) == Act.Quit
+
+        br.show_type(slim, "pictures")
+        let scratch = std.bytes.Bytes.with_capacity(512u64)
+        let stats = ScanStats { files: 6u64, symlinks: 0u64, dirs: 4u64, errors: 0u64, excluded: 0u64, elapsed_ms: 1u64, done: true }
+        for size in [(40u64, 5u64), (60u64, 16u64), (140u64, 40u64)] {
+            let (cols, rows) = size
+            c.set_terminal(cols, rows); br.set_terminal(cols, rows); br.refresh(slim)
+            let g = terminal.new_grid(cols, rows)
+            paint_cleaner(mut g, c, slim, br, stats, root, mut scratch)
+            c.types = type_totals(slim, ROOT_ID); c.ask = Ask.FileType
+            paint_cleaner(mut g, c, slim, br, stats, root, mut scratch)
+            c.ask = Ask.None
+        }
+    }
+}
+
+/// Sets a file's or folder's time to `days` before now.
+priv fn aged(path: str, days: i64) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let when = std.sys.FileTime.At { value: std.time.Timestamp { ns: std.time.wall_ns() - days * 86400i64 * 1_000_000_000i64 } }
+    std.sys.Fs.set_times(path, when, when)?
+}
+
+test "downloaded caches are offered, what is in use or irreplaceable is not" {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("tidy-caches")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let offered = [".cache/uv", ".cache/whisper", ".cache/torch/hub", ".cache/hyperframes/whisper", ".cache/hyperframes/chrome",
+            ".cache/codex-runtimes/codex-runtime-install-Ab1"]
+        let left = [".cache/hyperframes/history", ".cache/codex-runtimes/codex-primary-runtime", ".cache/torch/other", ".cache/mine"]
+        for d in offered { std.sys.Fs.make_dir_all("$root/$d")?; std.sys.write_text("$root/$d/blob", "x".repeat(9000u64))? }
+        for d in left { std.sys.Fs.make_dir_all("$root/$d")?; std.sys.write_text("$root/$d/blob", "x".repeat(9000u64))? }
+        let tree = scan_now(root)
+        let (now, lim) = later()
+        let Found { junk, .. } = find_junk(tree, root, now, lim)
+        let got = names_of(root, junk.view_of())
+        assert got.len() == offered.len
+        for d in offered { assert got.contains(d.clone()) && trash_refusal(root, "$root/$d").is_none() }
+        for d in left { assert trash_refusal(root, "$root/$d").is_some() }
+    }
+}
+
+test "a build folder shows how long its project has sat, ignoring the build folder itself" {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("tidy-idle")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        std.sys.Fs.make_dir_all("$root/repo/.git/logs")?
+        std.sys.Fs.make_dir_all("$root/repo/app/node_modules/pkg")?
+        std.sys.Fs.make_dir_all("$root/repo/app/src")?
+        std.sys.write_text("$root/repo/app/package.json", "{}")?
+        std.sys.write_text("$root/repo/app/src/main.js", "1")?
+        std.sys.write_text("$root/repo/app/node_modules/pkg/i.js", "x".repeat(30000u64))?
+        std.sys.write_text("$root/repo/.git/index", "i")?
+        std.sys.write_text("$root/repo/.git/logs/HEAD", "h")?
+        // The files are 300 days old, the newest at 100. Folders and .git's own files are left as of
+        // today, which must not count.
+        for p in ["repo/app/package.json", "repo/.git/logs/HEAD"] { aged("$root/$p", 300i64)? }
+        aged("$root/repo/app/src/main.js", 100i64)?
+        let .Ok(pair) = slim_scan(root, 20000u64) else { assert false; return }
+        let (tree, _) = pair
+        let now = std.time.wall_ns() / 1_000_000_000i64
+        let Found { junk, .. } = find_junk(tree, root, now, Limits { junk_min: 1u64, big_min: 1_000_000u64, old_secs: 1i64, installer_secs: 1i64 })
+        assert junk.len() == 1u64 && junk[0u64].why == "npm packages"
+        assert junk[0u64].idle >= 99i64 && junk[0u64].idle <= 101i64
+        assert idle_text(5i64) == "5d" && idle_text(100i64) == "3mo" && idle_text(800i64) == "2y"
+    }
+}
+
+test "models that share weights are one row, and tidy never moves a model" {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("tidy-models")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let lib = "$root/.ollama/models/manifests/registry.ollama.ai/library/qwen"
+        std.sys.Fs.make_dir_all(lib)?
+        std.sys.Fs.make_dir_all("$root/.mtplx/models/Org--Small-Model")?
+        std.sys.write_text("$root/.mtplx/models/Org--Small-Model/w.bin", "w".repeat(2_000_000u64))?
+        std.sys.write_text("$lib/9b", "{\"schemaVersion\":2,\"config\":{\"mediaType\":\"c\",\"digest\":\"sha256:cfg1\",\"size\":10},\"layers\":[{\"mediaType\":\"m\",\"digest\":\"sha256:big\",\"size\":5000}]}")?
+        std.sys.write_text("$lib/9b-long", "{\"config\":{\"digest\":\"sha256:cfg2\",\"size\":20},\"layers\":[{\"digest\":\"sha256:big\",\"size\":5000}]}")?
+        std.sys.write_text("$lib/broken", "not json")?
+        let tree = scan_now(root)
+        let now = std.time.wall_ns() / 1_000_000_000i64
+        let models = find_models(tree, root, now)
+        assert models.len() == 2u64
+        assert models[0u64].store == "MTPLX" && models[0u64].name == "Org/Small-Model" && models[0u64].bytes >= 2_000_000u64
+        assert models[1u64].store == "Ollama" && models[1u64].name == "qwen:9b" && models[1u64].tags.len() == 2u64
+        assert models[1u64].bytes == 5030u64
+        assert model_help(models[1u64], root).contains("  ollama rm qwen:9b-long")
+
+        let c = Cleaner.new(Found { junk: [], big: [] }, [])
+        c.models = move models
+        c.home = root.clone()
+        c.set_terminal(100u64, 30u64)
+        let br = BrowserState.new(BrowserOpts { apparent: false, si: false, read_only: false })
+        let _ = c.on_event(mut br, tree, press('6'))
+        assert c.tab == Tab.Models
+        for key in [press(' '), press('d'), press(terminal.KEY_ENTER)] {
+            assert c.on_event(mut br, tree, key) == Act.None && c.ask == Ask.Info && c.picks.len() == 0u64
+            assert c.on_event(mut br, tree, press('x')) == Act.None && c.ask == Ask.None
+        }
+        for size in [(40u64, 5u64), (60u64, 16u64), (80u64, 24u64), (140u64, 40u64)] {
+            let (cols, rows) = size
+            c.set_terminal(cols, rows)
+            let g = terminal.new_grid(cols, rows)
+            paint_preview(mut g, c, root, 1u64, 2u64)
+            c.ask = Ask.Info; c.info = model_help(c.models[1u64], root)
+            paint_preview(mut g, c, root, 1u64, 2u64)
+            c.ask = Ask.None
+        }
+    }
+}
+
+test "growth is compared with an earlier scan and names the deepest folder behind it" {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("tidy-grow")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        std.sys.Fs.make_dir_all("$root/work/a/deep")?
+        std.sys.Fs.make_dir_all("$root/still")?
+        std.sys.write_text("$root/still/f", "s".repeat(100000u64))?
+        std.sys.write_text("$root/work/a/deep/f", "x".repeat(40000u64))?
+        let day = 86400i64
+        let first = growth_above(scan_now(root), root, 1000i64, 10000u64, 50000u64)
+        assert first.since == -1i64 && first.rows.len() == 0u64
+        std.sys.write_text("$root/work/a/deep/g", "y".repeat(400000u64))?
+        let tree = scan_now(root)
+        let next = growth_above(tree, root, 1000i64 + 2i64 * day, 10000u64, 50000u64)
+        assert next.since == 2i64 * day && next.change >= 400000i64
+        assert next.rows.len() == 1u64 && next.rows[0u64].path == "$root/work/a/deep" && next.rows[0u64].delta >= 400000u64
+        // Minutes later the comparison is still with the older scan, not the one just made.
+        let again = growth_above(tree, root, 1000i64 + 2i64 * day + 60i64, 10000u64, 50000u64)
+        assert again.since == 2i64 * day + 60i64 && again.rows.len() == 1u64
+        // A day on, the newer one takes its place and nothing has grown since it.
+        let later_on = growth_above(tree, root, 1000i64 + 4i64 * day, 10000u64, 50000u64)
+        assert later_on.since == 2i64 * day && later_on.rows.len() == 0u64
+
+        // Enter on a row opens that folder; it cannot be moved from here.
+        let c = Cleaner.new(Found { junk: [], big: [] }, [])
+        c.grown = [Grown { path: next.rows[0u64].path.clone(), bytes: next.rows[0u64].bytes, delta: next.rows[0u64].delta, node: next.rows[0u64].node }]
+        c.since = next.since; c.change = next.change
+        c.set_terminal(100u64, 30u64)
+        let br = BrowserState.new(BrowserOpts { apparent: false, si: false, read_only: false })
+        br.set_terminal(100u64, 30u64)
+        br.refresh(tree)
+        let _ = c.on_event(mut br, tree, press('7'))
+        let _ = c.on_event(mut br, tree, press('d'))
+        assert c.ask == Ask.None && c.picks.len() == 0u64
+        let scratch = std.bytes.Bytes.with_capacity(512u64)
+        let stats = ScanStats { files: 3u64, symlinks: 0u64, dirs: 5u64, errors: 0u64, excluded: 0u64, elapsed_ms: 1u64, done: true }
+        for size in [(40u64, 5u64), (60u64, 16u64), (80u64, 24u64), (140u64, 40u64)] {
+            let (cols, rows) = size
+            let g = terminal.new_grid(cols, rows)
+            c.set_terminal(cols, rows)
+            paint_cleaner(mut g, c, tree, br, stats, root, mut scratch)
+        }
+        let _ = c.on_event(mut br, tree, press(terminal.KEY_ENTER))
+        assert c.tab == Tab.Folders && tree.path_of(br.cur_dir) == "$root/work/a/deep"
+    }
+}
+
+test "saved lists keep models, growth and project age" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tidy-cache2")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let home = std.sys.Fs.resolve(tmp.path())?
+        let places = Places { home: home.clone(), apps: "$home/apps", bin: "$home/.Trash" }
+        let first = item("$home/p/node_modules", 7u64)
+        first.idle = 40i64
+        let c = Cleaner.new(Found { junk: [first, item("$home/q", 3u64)], big: [] }, [])
+        c.models = [Model { name: "m:1", bytes: 5u64, days: 3i64, store: "Ollama", place: "$home/.ollama/models", tags: ["m:1", "m:2"] },
+            Model { name: "n", bytes: 4u64, days: -1i64, store: "MTPLX", place: "$home/n", tags: [] }]
+        c.grown = [Grown { path: "$home/g", bytes: 9u64, delta: 2u64, node: .None }]
+        c.since = 60i64; c.change = -500i64
+        save_lists(places, home, c, 1u64, 1000i64)?
+        let .Some(back) = load_lists(places, home, 1000i64 + 2i64 * 86400i64) else { assert false; return }
+        assert back.junk.len() == 2u64 && back.junk[0u64].idle == 42i64 && back.junk[1u64].idle == -1i64
+        assert back.models.len() == 2u64 && back.models[0u64].tags.len() == 2u64 && back.models[0u64].days == 5i64 && back.models[1u64].days == -1i64
+        assert back.grown.len() == 1u64 && back.grown[0u64].delta == 2u64 && back.since == 172860i64 && back.change == -500i64
+    }
+}
+
+test "long type and model lists fit the smallest window that opens them" {
+    let junk: Vec<Junk> = []
+    for i in 0..20 { junk.push(Junk { node: NodeId { raw: 0u32 }, path: "/h/$i", bytes: 9u64, mtime: 1i64, why: "type $i", has_git: false }) }
+    let c = Cleaner.new(Found { junk, big: [] }, [])
+    let tags: Vec<str> = []
+    for i in 0..30 { tags.push("m:$i") }
+    c.models = [Model { name: "m:0", bytes: 5u64, days: 1i64, store: "Ollama", place: "/h", tags }]
+    let br = BrowserState.new(BrowserOpts { apparent: false, si: false, read_only: false })
+    let tree: Tree = Tree.new("/h", "h", 0u64, 0u64, 0u64, 0i64)
+    c.set_terminal(ASK_MIN_COLS, ASK_MIN_ROWS)
+    let g = terminal.new_grid(ASK_MIN_COLS, ASK_MIN_ROWS)
+    let scratch = std.bytes.Bytes.with_capacity(512u64)
+    let stats = ScanStats { files: 1u64, symlinks: 0u64, dirs: 1u64, errors: 0u64, excluded: 0u64, elapsed_ms: 1u64, done: true }
+    let _ = c.on_event(mut br, tree, press('f'))
+    for i in 0..25 { let _ = c.on_event(mut br, tree, press('j')); paint_cleaner(mut g, c, tree, br, stats, "/h", mut scratch) }
+    assert c.pick_at == 20u64
+    let _ = c.on_event(mut br, tree, press(terminal.KEY_ESCAPE))
+    let _ = c.on_event(mut br, tree, press('6'))
+    let _ = c.on_event(mut br, tree, press(terminal.KEY_ENTER))
+    assert c.ask == Ask.Info
+    paint_cleaner(mut g, c, tree, br, stats, "/h", mut scratch)
+}
