@@ -38,7 +38,7 @@ uninstall: ## Remove dt and its saved lists
 	rm -f "$(PREFIX)/dt"
 	rm -rf "$(HOME)/Library/Caches/dt"
 
-demo: build ## Re-record the screenshots and demo video (needs ffmpeg)
+demo: build ## Re-record the screenshots and demo GIF (needs ffmpeg)
 	python3 -I scripts/demo.py bin/dt docs/media
 
 clean: ## Remove build output and caches

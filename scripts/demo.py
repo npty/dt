@@ -1,4 +1,4 @@
-"""Record the README's screenshots and demo video from a made-up home folder.
+"""Record the README's screenshots and demo GIF from a made-up home folder.
 
     python3 scripts/demo.py bin/dt docs/media
 
@@ -45,6 +45,8 @@ def build_home():
 
     def file(path, size, days=0):
         put(f"{HOME}/{path}", int(size * MB), days, base)
+
+    os.makedirs(HOME + "/.Trash")
 
     def project(name, marker, idle, *folders):
         text(f"{HOME}/code/{name}/{marker}", "{}", idle)
@@ -222,7 +224,10 @@ def record():
         entries = []
         for number, (keys, caption, seconds, shot) in enumerate(SCRIPT):
             terminal.press(*keys)
-            image = render(terminal.screen())
+            screen = terminal.screen()
+            if "not moved" in screen:
+                sys.exit("ABORTED: a move failed, so the recording would be wrong")
+            image = render(screen)
             if shot:
                 image.save(f"{OUT}/{shot}.png", optimize=True)
             captioned(image, caption).save(f"{frames}/{number:02}.png")
@@ -231,7 +236,6 @@ def record():
             # ffmpeg ignores the last duration unless the last file is named again.
             f.write("".join(entries) + f"file '{frames}/{len(SCRIPT) - 1:02}.png'\n")
         ffmpeg = ["ffmpeg", "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", f"{frames}/list.txt"]
-        subprocess.run(ffmpeg + ["-vf", "fps=10,format=yuv420p", "-movflags", "+faststart", f"{OUT}/demo.mp4"], check=True)
         gif = "fps=5,scale=1000:-1:flags=lanczos,split[a][b];[a]palettegen=max_colors=128[p];[b][p]paletteuse=dither=none"
         subprocess.run(ffmpeg + ["-vf", gif, f"{OUT}/demo.gif"], check=True)
     finally:

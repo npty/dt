@@ -11,7 +11,8 @@ It never deletes: everything goes to the Trash, after you confirm.
 
 ![dt demo](docs/media/demo.gif)
 
-[Watch as MP4](docs/media/demo.mp4). All screenshots show a made-up home folder.
+[**Watch the narrated tour**](docs/media/tour.mp4) (97 s, with sound). The screenshots and videos show a made-up
+home folder.
 
 ## Features
 
@@ -138,7 +139,7 @@ make check    # unit tests, linter, release build, end-to-end run
 The end-to-end run works on a throwaway home folder and refuses to type anything unless the
 program is looking at it.
 
-`make demo` records the screenshots and video again. It also needs `tmux`, `ffmpeg`
+`make demo` records the screenshots and GIF again. It also needs `tmux`, `ffmpeg`
 (`brew install tmux ffmpeg`) and Pillow (`python3 -m pip install pillow`).
 
 See [Architecture](docs/architecture.md) and [Contributing](CONTRIBUTING.md).
