@@ -1,0 +1,149 @@
+/// What gets offered: junk, unused files, project age, games, file types.
+namespace dt
+
+test "a recent open date hides an item, an old or missing one keeps it" {
+    let day: i64 = 86400i64
+    assert unused_reason(0i64, .Some(999i64 * day), 1000i64 * day, 180i64 * day).is_none()
+    assert unused_reason(0i64, .Some(100i64 * day), 1000i64 * day, 180i64 * day) == .Some("last used 900d ago")
+    let now: i64 = 20000i64 * day
+    let half: i64 = 180i64 * day
+    assert unused_reason(now - 10i64 * day, .None, now, half).is_none()
+    assert unused_reason(now - 900i64 * day, .None, now, half) == .Some("unchanged 900d")
+    assert unused_reason(315532800i64, .None, now, half) == .Some("no dates recorded")
+    assert app_unused_reason(.None, .Some(now - 81i64 * day), now, half) == .Some("unopened, added 81d ago")
+    assert app_unused_reason(.None, .Some(now - 5i64 * day), now, half).is_none()
+    assert app_unused_reason(.Some(now - 10i64 * day), .Some(now - 900i64 * day), now, half).is_none()
+}
+
+test "the finder offers rebuildable and stale things only" {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("dt-find")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        build_home(root)?
+        let tree = scan_now(root)
+        let (now, lim) = later()
+        let Found { junk, big } = find_junk(tree, root, now, lim)
+        assert names_of(root, junk.view_of()) == ["Downloads/setup.dmg", "Library/Caches/com.demo", "web/node_modules"]
+        assert names_of(root, big.view_of()) == ["Downloads/notes.txt", "Movies/film.mov", "plain/node_modules/a.js"]
+        // Nothing is stale today, so nothing big or installer-like shows.
+        let today = now - 400i64 * 86400i64
+        let Found { junk: fresh_junk, big: fresh_big } = find_junk(tree, root, today, lim)
+        assert names_of(root, fresh_junk.view_of()) == ["Library/Caches/com.demo", "web/node_modules"]
+        assert fresh_big.len() == 0u64
+    }
+}
+
+test "a game record is read, and non-games and junk are ignored" {
+    let text: str = "\"AppState\"\n{\n\t\"appid\"\t\t\"42\"\n\t\"name\"\t\t\"The \\\"Best\\\" Game\"\n\t\"SizeOnDisk\"\t\t\"5000\"\n\t\"LastPlayed\"\t\t\"86400\"\n}\n"
+    let .Some(game) = game_of(text, "/Users/me/Library/Application Support/Steam/steamapps/appmanifest_42.acf", 864000i64) else { assert false; return }
+    assert game.name == "The \"Best\" Game" && game.bytes == 5000u64 && game.days_ago == .Some(9i64) && game.place == "Mac Steam"
+    assert uninstall_hint(game).starts_with("uninstall in Steam:") && uninstall_hint(game).str_width() < 79u64
+    assert library_of("/Users/me/Library/Application Support/CrossOver/Bottles/Win/drive_c/x") == "CrossOver · Win"
+    assert game_of("\"appid\" \"228980\"\n\"name\" \"Steamworks\"", "/x", 1i64).is_none()
+    assert game_of("not a record", "/x", 1i64).is_none()
+    assert played_text(.None) == "no record" && played_text(.Some(0i64)) == "today"
+}
+
+test "games are found in every library even when small files are folded, and cannot be trashed" {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("dt-games")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let mac: str = "$root/Library/Application Support/Steam/steamapps"
+        let win: str = "$root/Library/Application Support/CrossOver/Bottles/Win/drive_c/Program Files (x86)/Steam/steamapps"
+        std.sys.Fs.make_dir_all(mac)?
+        std.sys.Fs.make_dir_all(win)?
+        std.sys.Fs.make_dir_all("$root/elsewhere")?
+        std.sys.write_text("$mac/appmanifest_1.acf", "\"appid\" \"1\"\n\"name\" \"Small\"\n\"SizeOnDisk\" \"10\"")?
+        std.sys.write_text("$win/appmanifest_2.acf", "\"appid\" \"2\"\n\"name\" \"Huge\"\n\"SizeOnDisk\" \"900\"")?
+        std.sys.write_text("$root/elsewhere/appmanifest_3.acf", "\"appid\" \"3\"\n\"name\" \"Not in a library\"")?
+        let .Ok(pair) = slim_scan(root, 1_000_000u64) else { assert false; return }
+        let (tree, _) = pair
+        let games = find_games(tree, 1000i64)
+        assert games.len() == 2u64
+        assert games[0].name == "Huge" && games[0].place == "CrossOver · Win"
+        assert games[1].name == "Small" && games[1].place == "Mac Steam"
+
+        let c = Cleaner.new(Found { junk: [], big: [] }, [])
+        c.games = move games
+        c.set_terminal(100u64, 30u64)
+        let br = BrowserState.new()
+        br.set_rows(30u64)
+        br.refresh(tree)
+        let _ = c.on_event(mut br, tree, press('5'))
+        for key in [press(' '), press('d'), press(terminal.KEY_ENTER)] {
+            assert c.on_event(mut br, tree, key) == Action.None && c.dialog == Dialog.None && c.picks.len() == 0u64
+            assert c.status.starts_with("uninstall in CrossOver's Steam")
+        }
+        let _ = c.on_event(mut br, tree, press('j'))
+        let _ = c.on_event(mut br, tree, press('d'))
+        assert c.status.starts_with("uninstall in Steam:")
+        let g = terminal.new_grid(100u64, 30u64)
+        let stats = ScanStats { files: 3u64, symlinks: 0u64, dirs: 1u64, errors: 0u64, excluded: 0u64, elapsed_ms: 1u64, done: true }
+        let scratch = std.bytes.Bytes.with_capacity(512u64)
+        paint_cleaner(mut g, c, tree, br, stats, root, mut scratch)
+    }
+}
+
+test "file types are told apart by their ending" {
+    assert type_of(b"a.MP4") == TYPE_VIDEO && type_of(b"x.y.heic") == TYPE_PICTURE && type_of(b"s.flac") == TYPE_AUDIO
+    assert type_of(b"cv.pdf") == TYPE_DOCUMENT && type_of(b"b.tar.gz") == TYPE_ARCHIVE && type_of(b"App.dmg") == TYPE_ARCHIVE
+    for other in ["mp4", ".zip", "main.ts", "a.", "", "file.averylongending", "lib.rlib"] {
+        let bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+        bytes.push_str(other)
+        assert type_of(bytes.view_of()) == TYPE_OTHER
+    }
+}
+
+test "downloaded caches are offered, what is in use or irreplaceable is not" {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("dt-caches")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let offered = [".cache/uv", ".cache/whisper", ".cache/torch/hub", ".cache/hyperframes/whisper", ".cache/hyperframes/chrome",
+            ".cache/codex-runtimes/codex-runtime-install-Ab1"]
+        let left = [".cache/hyperframes/history", ".cache/codex-runtimes/codex-primary-runtime", ".cache/torch/other", ".cache/mine"]
+        for d in offered { std.sys.Fs.make_dir_all("$root/$d")?; std.sys.write_text("$root/$d/blob", "x".repeat(9000u64))? }
+        for d in left { std.sys.Fs.make_dir_all("$root/$d")?; std.sys.write_text("$root/$d/blob", "x".repeat(9000u64))? }
+        let tree = scan_now(root)
+        let (now, lim) = later()
+        let Found { junk, .. } = find_junk(tree, root, now, lim)
+        let got = names_of(root, junk.view_of())
+        assert got.len() == offered.len
+        for d in offered { assert got.contains(d.clone()) && trash_refusal(root, "$root/$d").is_none() }
+        for d in left { assert trash_refusal(root, "$root/$d").is_some() }
+    }
+}
+
+test "a build folder shows how long its project has sat, ignoring the build folder itself" {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("dt-idle")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        std.sys.Fs.make_dir_all("$root/repo/.git/logs")?
+        std.sys.Fs.make_dir_all("$root/repo/app/node_modules/pkg")?
+        std.sys.Fs.make_dir_all("$root/repo/app/src")?
+        std.sys.write_text("$root/repo/app/package.json", "{}")?
+        std.sys.write_text("$root/repo/app/src/main.js", "1")?
+        std.sys.write_text("$root/repo/app/node_modules/pkg/i.js", "x".repeat(30000u64))?
+        std.sys.write_text("$root/repo/.git/index", "i")?
+        std.sys.write_text("$root/repo/.git/logs/HEAD", "h")?
+        // The files are 300 days old, the newest at 100. Folders and .git's own files are left as of
+        // today, which must not count.
+        for p in ["repo/app/package.json", "repo/.git/logs/HEAD"] { aged("$root/$p", 300i64)? }
+        aged("$root/repo/app/src/main.js", 100i64)?
+        let .Ok(pair) = slim_scan(root, 20000u64) else { assert false; return }
+        let (tree, _) = pair
+        let now = std.time.wall_ns() / 1_000_000_000i64
+        let Found { junk, .. } = find_junk(tree, root, now, Limits { junk_min: 1u64, big_min: 1_000_000u64, old_secs: 1i64, installer_secs: 1i64 })
+        assert junk.len() == 1u64 && junk[0u64].why == "npm packages"
+        assert junk[0u64].idle >= 99i64 && junk[0u64].idle <= 101i64
+        assert idle_text(5i64) == "5d" && idle_text(100i64) == "3mo" && idle_text(800i64) == "2y"
+    }
+}
+
+test "Steam's quoted values are unescaped" {
+    assert vdf_value("\t\"name\"\t\t\"A \\\"B\\\"\"\n", "name") == .Some("A \"B\"")
+    assert vdf_value("\"other\" \"x\"", "name").is_none()
+}

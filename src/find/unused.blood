@@ -1,0 +1,61 @@
+/// What has not been opened for a long time.
+namespace dt
+
+pub fn find_apps(tree: Tree, apps_dir: str) -> Vec<Junk> {
+    let apps: Vec<Junk> = []
+    if !tree.is_dir(ROOT_ID) { return apps }
+    let (lo, hi) = child_range(tree, ROOT_ID)
+    for i in lo..hi {
+        let id: NodeId = tree.children[i]
+        let n: Node = tree.nodes[id.raw.to_u64()]
+        if !(n.flags.kind() is EntryKind.Dir) || !(n.flags.exclude() is ExcludeKind.None) { continue }
+        let path = tree.path_of(id)
+        if app_refusal(apps_dir, path).is_some() { continue }
+        let mtime: i64 = tree.dirs[n.aux.to_u64()].mtime
+        apps.push(Junk { node: id, path, bytes: n.dsize, mtime, why: "app", has_git: false })
+    }
+    sort_largest_first(mut apps)
+    apps
+}
+
+/// 2000-01-01. Archives often stamp files 1980 or 1970, which says nothing about their age.
+const REAL_TIME: i64 = 946684800i64
+
+/// An app never opened here must have been around at least this long to be listed.
+const APP_SETTLE_SECS: i64 = 60i64 * 86400i64
+
+pub fn unused_reason(mtime: i64, last_used: Option<i64>, now: i64, old_secs: i64) -> Option<str> {
+    match last_used {
+        .Some(at) => if now - at > old_secs { .Some("last used ${(now - at) / 86400i64}d ago") } else { .None },
+        .None => if mtime < REAL_TIME { .Some("no dates recorded") }
+            else if now - mtime > old_secs { .Some("unchanged ${(now - mtime) / 86400i64}d") } else { .None },
+    }
+}
+
+/// Apps differ: macOS only knows about opens since the app arrived on this Mac, so say that.
+pub fn app_unused_reason(last_used: Option<i64>, added: Option<i64>, now: i64, old_secs: i64) -> Option<str> {
+    if last_used is .Some(at) {
+        return if now - at > old_secs { .Some("last used ${(now - at) / 86400i64}d ago") } else { .None }
+    }
+    match added {
+        .Some(at) => if now - at > APP_SETTLE_SECS { .Some("unopened, added ${(now - at) / 86400i64}d ago") } else { .None },
+        .None => .Some("no open recorded"),
+    }
+}
+
+priv fn date_of(path: str, attribute: str) -> Option<i64> needs { CoreFoundation } {
+    try { spotlight_date(path, attribute)? } catch { std.Malformed { .. } => .None }
+}
+
+pub fn drop_recently_used(move items: Vec<Junk>, apps: bool, now: i64, old_secs: i64) -> Vec<Junk> needs { CoreFoundation } {
+    let kept: Vec<Junk> = []
+    for i in 0..items.len() {
+        let seen: Option<i64> = date_of(items[i].path, "kMDItemLastUsedDate")
+        let reason: Option<str> = if apps { app_unused_reason(seen, date_of(items[i].path, "kMDItemDateAdded"), now, old_secs) }
+            else { unused_reason(items[i].mtime, seen, now, old_secs) }
+        if reason is .Some(why) {
+            kept.push(Junk { node: items[i].node, path: items[i].path.clone(), bytes: items[i].bytes, mtime: items[i].mtime, why, has_git: items[i].has_git })
+        }
+    }
+    kept
+}

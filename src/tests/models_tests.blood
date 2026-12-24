@@ -1,0 +1,67 @@
+/// AI model stores.
+namespace dt
+
+test "models that share weights are one row, and dt never moves a model" {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("dt-models")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let lib = "$root/.ollama/models/manifests/registry.ollama.ai/library/qwen"
+        std.sys.Fs.make_dir_all(lib)?
+        std.sys.Fs.make_dir_all("$root/.mtplx/models/Org--Small-Model")?
+        std.sys.write_text("$root/.mtplx/models/Org--Small-Model/w.bin", "w".repeat(2_000_000u64))?
+        std.sys.write_text("$lib/9b", "{\"schemaVersion\":2,\"config\":{\"mediaType\":\"c\",\"digest\":\"sha256:cfg1\",\"size\":10},\"layers\":[{\"mediaType\":\"m\",\"digest\":\"sha256:big\",\"size\":5000}]}")?
+        std.sys.write_text("$lib/9b-long", "{\"config\":{\"digest\":\"sha256:cfg2\",\"size\":20},\"layers\":[{\"digest\":\"sha256:big\",\"size\":5000}]}")?
+        std.sys.write_text("$lib/broken", "not json")?
+        let tree = scan_now(root)
+        let now = std.time.wall_ns() / 1_000_000_000i64
+        let models = find_models(tree, root, now)
+        assert models.len() == 2u64
+        assert models[0u64].store == "MTPLX" && models[0u64].name == "Org/Small-Model" && models[0u64].bytes >= 2_000_000u64
+        assert models[1u64].store == "Ollama" && models[1u64].name == "qwen:9b" && models[1u64].tags.len() == 2u64
+        assert models[1u64].bytes == 5030u64
+        assert model_help(models[1u64], root).contains("  ollama rm qwen:9b-long")
+
+        let c = Cleaner.new(Found { junk: [], big: [] }, [])
+        c.models = move models
+        c.home = root.clone()
+        c.set_terminal(100u64, 30u64)
+        let br = BrowserState.new()
+        let _ = c.on_event(mut br, tree, press('6'))
+        assert c.tab == Tab.Models
+        for key in [press(' '), press('d'), press(terminal.KEY_ENTER)] {
+            assert c.on_event(mut br, tree, key) == Action.None && c.dialog == Dialog.ModelInfo && c.picks.len() == 0u64
+            assert c.on_event(mut br, tree, press('x')) == Action.None && c.dialog == Dialog.None
+        }
+        for size in [(40u64, 5u64), (60u64, 16u64), (80u64, 24u64), (140u64, 40u64)] {
+            let (cols, rows) = size
+            c.set_terminal(cols, rows)
+            let g = terminal.new_grid(cols, rows)
+            paint_preview(mut g, c, root, 1u64, 2u64)
+            c.dialog = Dialog.ModelInfo; c.info = model_help(c.models[1u64], root)
+            paint_preview(mut g, c, root, 1u64, 2u64)
+            c.dialog = Dialog.None
+        }
+    }
+}
+
+test "Hugging Face and LM Studio folders are listed with the folder to remove" {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("dt-stores")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let hub = "$root/.cache/huggingface/hub"
+        std.sys.Fs.make_dir_all("$hub/models--org--big/blobs")?
+        std.sys.Fs.make_dir_all("$hub/datasets--org--data")?
+        std.sys.Fs.make_dir_all("$root/.lmstudio/models/pub/small")?
+        std.sys.Fs.make_dir_all("$root/.lmstudio/models/pub/empty")?
+        std.sys.write_text("$hub/models--org--big/blobs/w", "w".repeat(3_000_000u64))?
+        std.sys.write_text("$hub/datasets--org--data/d", "d".repeat(3_000_000u64))?
+        std.sys.write_text("$root/.lmstudio/models/pub/small/w.gguf", "w".repeat(2_000_000u64))?
+        let models = find_models(scan_now(root), root, std.time.wall_ns() / 1_000_000_000i64)
+        assert models.len() == 2u64
+        assert models[0u64].store == "Hugging Face" && models[0u64].name == "org/big"
+        assert models[1u64].store == "LM Studio" && models[1u64].name == "pub/small"
+        assert model_help(models[1u64], root).contains("  ~/.lmstudio/models/pub/small")
+    }
+}

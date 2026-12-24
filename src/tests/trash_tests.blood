@@ -1,0 +1,95 @@
+/// What may move, and that moving is safe and reversible.
+namespace dt
+
+test "ordinary files and rebuildable folders may be trashed" {
+    for p in ["Downloads/old.dmg", "code/app/node_modules", "code/app/.venv", "code/app/.next",
+        "Library/Caches/com.x", "Movies/clip.mov", ".npm/_cacache/ab"] {
+        assert trash_refusal(HOME, "$HOME/$p").is_none()
+    }
+}
+
+test "dangerous paths are refused, whatever their capitals" {
+    for p in ["Documents", "documents", "Library", "LIBRARY", "Library/Caches", "Library/Keychains/login.keychain-db",
+        "library/Keychains/x", "Library/Application Support/App", ".ssh/id_ed25519", "code/app/.git",
+        "code/app/.GIT/config", "Pictures/P.PhotosLibrary", "Pictures/P.photoslibrary/originals/a.jpg",
+        "Applications/X.app/Contents/x", "Downloads/../.ssh/key", "Downloads//x", "Library/Caches/../Keychains",
+        "Library/Caches/.ssh", ".Trash/old", "Applications/Some Tool/lib/core", "x/Qt.framework/Versions/A/Qt", ".config/thing", "code/.venv/lib", "bad\u{FFFD}name"] {
+        assert trash_refusal(HOME, "$HOME/$p").is_some()
+    }
+    assert trash_refusal(HOME, HOME).is_some()
+    assert trash_refusal(HOME, "/etc/hosts").is_some()
+    assert trash_refusal(HOME, "/Users/meddle/x").is_some()
+}
+
+test "only a whole app sitting in the Applications folder may leave it" {
+    assert app_refusal("/Applications", "/Applications/Big.app").is_none()
+    for p in ["/Applications", "/Applications/Big.app/Contents", "/Applications/Utilities", "/Applications/Safari.app",
+        "/Applications/../Users/me/x.app", "/System/Applications/Mail.app"] {
+        assert app_refusal("/Applications", p).is_some()
+    }
+}
+
+test "no random path with a dot-dot or keys gets through" {
+    let atoms = ["..", "Library", "Caches", ".ssh", "Downloads", "a", ".git", "", "X.app", "."]
+    verify.property(seed: 7, trials: 5000) { mut t =>
+        let path = HOME.clone()
+        let dots = false
+        for _ in 0..1 + t.pick(6) {
+            let atom = atoms[t.pick(atoms.len())]
+            if atom == ".." { dots = true }
+            path.push("/")
+            path.push(atom)
+        }
+        let allowed = trash_refusal(HOME, path).is_none()
+        !(allowed && (dots || path.contains("/.ssh") || path.contains("/.git")))
+    }
+}
+
+test "a move goes to the bin, never overwrites, and comes back" {
+    provide { std.sys.Host, std.os.Libc, Rename } {
+        let tmp = std.r#test.TempDir.with_prefix("dt-move")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        std.sys.Fs.make_dir_all("$root/home/Downloads")?
+        std.sys.Fs.make_dir_all("$root/home/.ssh")?
+        std.sys.Fs.make_dir_all("$root/bin")?
+        std.sys.Fs.make_dir_all("$root/apps/Old.app")?
+        std.sys.write_text("$root/bin/a.dmg", "already there")?
+        std.sys.write_text("$root/home/Downloads/a.dmg", "new one")?
+        std.sys.write_text("$root/home/.ssh/key", "k")?
+        std.os.symlink("../.ssh", "$root/home/Downloads/link")?
+        let places = Places { home: "$root/home", apps: "$root/apps", bin: "$root/bin" }
+
+        let .Ok(moved) = discard(places, "$root/home/Downloads/a.dmg") else { assert false; return }
+        assert moved.to == "$root/bin/a.dmg 1"
+        assert std.sys.Fs.exists("$root/bin/a.dmg 1")? && !std.sys.Fs.exists("$root/home/Downloads/a.dmg")?
+        assert restore(moved)
+        assert std.sys.Fs.exists("$root/home/Downloads/a.dmg")? && std.sys.Fs.exists("$root/bin/a.dmg")?
+
+        // Through a symlinked folder the rules see an ordinary path; macOS refuses the move.
+        assert discard(places, "$root/home/Downloads/link/key") is .Err(_)
+        assert discard(places, "$root/home/.ssh/key") is .Err(_)
+        assert std.sys.Fs.exists("$root/home/.ssh/key")?
+
+        let .Ok(app) = discard(places, "$root/apps/Old.app") else { assert false; return }
+        assert std.sys.Fs.exists("$root/bin/Old.app")?
+        assert restore(app)
+    }
+}
+
+test "undo never overwrites what has since taken the old place" {
+    provide { std.sys.Host, std.os.Libc, Rename } {
+        let tmp = std.r#test.TempDir.with_prefix("dt-undo")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        std.sys.Fs.make_dir_all("$root/home/Downloads")?
+        std.sys.Fs.make_dir_all("$root/bin")?
+        std.sys.write_text("$root/home/Downloads/a", "old")?
+        let places = Places { home: "$root/home", apps: "$root/apps", bin: "$root/bin" }
+        let .Ok(moved) = discard(places, "$root/home/Downloads/a") else { assert false; return }
+        std.sys.write_text("$root/home/Downloads/a", "new")?
+        assert !restore(moved)
+        assert std.sys.Fs.read_text("$root/home/Downloads/a")? == "new"
+        assert std.sys.Fs.read_text(moved.to)? == "old"
+    }
+}

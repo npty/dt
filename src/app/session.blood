@@ -1,0 +1,93 @@
+/// One run of dt: scan, show the lists, act on them, and scan again when asked.
+namespace dt
+
+pub struct Session { places: Places, root: str, every_file: bool }
+
+priv fn resolved(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => path.clone() }
+}
+
+fn run(args: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, walk.DarwinBulkSys, std.tasks.Tasks, Rename, CoreFoundation, IoPolicy }
+{
+    let cli: Cli = try { parse_command_line(args)? } catch { u => return cli.report(move u) }
+    let home: str = resolved(std.sys.Env.var("HOME") ?? "")
+    if home.len < 2u64 { std.sys.Stdio.eprintln("dt: HOME is not set"); return 1u8 }
+    if !never_download() { std.sys.Stdio.eprintln("dt: could not switch off iCloud downloads, stopping"); return 1u8 }
+    let apps: str = resolved(std.sys.Env.var("DT_APPS") ?? "/Applications")
+    let root: str = match cli.folder { .Some(folder) => resolved(folder), .None => home.clone() }
+    let session: Session = Session { places: Places { bin: "$home/.Trash", home, apps }, root, every_file: cli.every_file }
+    // A moving progress line only makes sense on a terminal.
+    let progress: bool = std.sys.Stdio.is_tty(2)
+    if cli.report { report_once(session, cli.all, progress) } else { run_screens(session, progress) }
+}
+
+priv fn unreadable(session: Session, code: i32) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("dt: cannot read ${human_sanitize_str(session.root)} (error $code)")
+    1u8
+}
+
+priv fn scan_first(session: Session, progress: bool) -> Result<Survey, i32>
+    needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks, std.sys.Clock, CoreFoundation }
+{
+    std.sys.Stdio.eprintln("dt: scanning ${human_sanitize_str(session.root)} ...")
+    survey(session, progress)
+}
+
+priv fn report_once(session: Session, all: bool, progress: bool) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks, std.sys.Clock, CoreFoundation }
+{
+    match scan_first(session, progress) {
+        .Ok(found) => {
+            let _ = remember(session, found)
+            let text: std.bytes.Bytes = render_report(found.tree, found.stats, found.cleaner, all)
+            try { std.sys.Stdio.write_out(text.view_of())?; 0u8 } catch { std.sys.IoError { .. } => 1u8 }
+        },
+        .Err(code) => if code == std.os.EINTR { 0u8 } else { unreadable(session, code) },
+    }
+}
+
+/// Saved lists come up at once with the new scan running behind them; without any, scan first.
+priv fn screen_once(session: Session, progress: bool, mut undo: Vec<Vec<Moved>>) -> Result<Action, i32>
+    needs { std.sys.Fs, std.sys.Stdio, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, walk.DarwinBulkSys, std.tasks.Tasks, std.sys.Clock, Rename, CoreFoundation }
+{
+    let on_terminal: bool = std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
+    let saved: Option<Cleaner> = if on_terminal { load_lists(session.places, session.root, unix_now()) } else { .None }
+    match move saved {
+        .Some(before) => {
+            let old: Cleaner = move before
+            let h: terminal.Host = terminal.Host.open()
+            let ended: Result<Action, i32> = match run_preview(mut h, mut old, session) {
+                .Ok(fresh) => .Ok(browse(mut h, move fresh, session, mut undo)),
+                .Err(code) => .Err(code),
+            }
+            let _ = terminal.Host.close(move h)
+            move ended
+        },
+        .None => match scan_first(session, progress) {
+            .Ok(fresh) => {
+                let h: terminal.Host = terminal.Host.open()
+                let act: Action = if h.is_tty() { browse(mut h, move fresh, session, mut undo) } else { Action.Quit }
+                let _ = terminal.Host.close(move h)
+                .Ok(act)
+            },
+            .Err(code) => .Err(code),
+        },
+    }
+}
+
+priv fn run_screens(session: Session, progress: bool) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, walk.DarwinBulkSys, std.tasks.Tasks, std.sys.Clock, Rename, CoreFoundation }
+{
+    let undo: Vec<Vec<Moved>> = []
+    loop {
+        match screen_once(session, progress, mut undo) {
+            .Ok(act) => if act != Action.Rescan { break },
+            .Err(code) => {
+                if code == std.os.EINTR { break }
+                return unreadable(session, code)
+            },
+        }
+    }
+    0u8
+}

@@ -1,0 +1,6 @@
+/// Reading files that may well not be there.
+namespace dt
+
+fn read_text_if_present(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+}

@@ -1,0 +1,50 @@
+/// The terminal plumbing both screens share: drawing frames and reading events.
+namespace dt
+
+struct Console {
+    grid: terminal.Grid, enc: terminal.Encoder, out: std.bytes.Bytes, rx: std.bytes.Bytes,
+    keys: terminal.InputStream, from_host: bool = false,
+}
+
+fn Console.open(h: terminal.Host) -> Console needs { terminal.HostSys, std.os.Libc } {
+    let ws: terminal.Winsize = h.size()
+    let (cols, rows) = (ws.ws_col.to_u64(), ws.ws_row.to_u64())
+    Console {
+        grid: terminal.new_grid(cols, rows), enc: terminal.new_encoder(true),
+        out: std.bytes.Bytes.with_capacity(terminal.frame_capacity(cols, rows)),
+        rx: std.bytes.Bytes.with_capacity(512u64), keys: terminal.input_stream(),
+    }
+}
+
+/// Writes what changed in the grid. False when the terminal is gone.
+fn Console.flush(mut c: Console, mut h: terminal.Host) -> bool needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    c.out.clear()
+    let _ = terminal.diff(mut c.grid, mut c.enc, mut c.out)
+    c.out.len() == 0u64 || h.write(c.out.view_of())
+}
+
+/// Waits for input, no later than `wake` (0: no limit). False when the terminal is gone.
+fn Console.read(mut c: Console, mut h: terminal.Host, wake: u64) -> bool needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    terminal.compact_input(mut c.keys, mut c.rx)
+    // A half-read key has its own, earlier deadline.
+    let held: u64 = c.keys.deadline
+    let due: u64 = if held != 0u64 && (wake == 0u64 || held < wake) { held } else { wake }
+    let buf: [u8; 128] = [0u8; 128]
+    h.sync_input_deadline(due)
+    let got: i64 = h.read(due, mut buf)
+    if got < 0 { return false }
+    c.from_host = got > 0 && h.last_read_was_report()
+    if got > 0 { c.rx.push_bytes(buf[0..got.to_u64()]) }
+    true
+}
+
+/// The next decoded event. A resize has already been applied to the grid when it is returned.
+fn Console.next(mut c: Console) -> terminal.Event {
+    let ev: terminal.Event = if c.from_host { terminal.decode_host_report(mut c.keys, c.rx.view_of(), std.perf.now_ns()) }
+        else { terminal.decode(mut c.keys, c.rx.view_of(), std.perf.now_ns()) }
+    if ev is terminal.Event.Resize { cols, rows, .. } {
+        terminal.resize(mut c.grid, if cols > 0u32 { cols.to_u64() } else { 80u64 }, if rows > 0u32 { rows.to_u64() } else { 24u64 })
+        terminal.redraw(mut c.grid, mut c.enc)
+    }
+    ev
+}

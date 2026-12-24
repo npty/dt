@@ -1,0 +1,16 @@
+/// The command line.
+namespace dt
+
+test "flags and the folder are read" {
+    let none = parse_command_line([])?
+    assert !none.report && !none.all && !none.every_file && none.folder.is_none()
+    let all = parse_command_line(["--report", "--all", "--every-file", "/tmp/x"])?
+    assert all.report && all.all && all.every_file && all.folder == .Some("/tmp/x")
+}
+
+test "help and version end cleanly, anything unknown is a usage error" {
+    for (arg, code) in [("--help", 0u8), ("--version", 0u8), ("--nope", 2u8)] {
+        let got: u8 = try { let _ = parse_command_line([arg.clone()])?; 9u8 } catch { u => u.code }
+        assert got == code
+    }
+}

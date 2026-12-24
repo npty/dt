@@ -1,0 +1,96 @@
+/// Colours and small drawing helpers.
+namespace dt
+
+priv fn cl_style(fg: u32, bg: u32, bold: bool) -> terminal.Style {
+    terminal.Style { fg: terminal.hex_color(fg), bg: terminal.hex_color(bg), attr: if bold { terminal.ATTR_BOLD } else { terminal.ATTR_NONE } }
+}
+
+const INK: u32 = 0xE5E7EBu32
+
+const MUTED: u32 = 0x8B93A7u32
+
+const DARK: u32 = 0x0B0E14u32
+
+const BASE: u32 = 0x10131Au32
+
+const STRIPE: u32 = 0x141823u32
+
+const CHROME: u32 = 0x1B202Cu32
+
+const PICKED: u32 = 0x2A3650u32
+
+const TRACK: u32 = 0x262C3Au32
+
+const GREEN: u32 = 0x34D399u32
+
+const AMBER: u32 = 0xFBBF24u32
+
+const ORANGE: u32 = 0xFB923Cu32
+
+const YELLOW: u32 = 0xFDE047u32
+
+const RED: u32 = 0xF87171u32
+
+const PURPLE: u32 = 0xA78BFAu32
+
+const TEAL: u32 = 0x2DD4BFu32
+
+const BLUE: u32 = 0x60A5FAu32
+
+const PINK: u32 = 0xF472B6u32
+
+priv fn accent(tab: Tab) -> u32 {
+    match tab { Tab.Cleanable => GREEN, Tab.Big => AMBER, Tab.Apps => PURPLE, Tab.Folders => BLUE, Tab.Games => PINK, Tab.Models => TEAL, Tab.Grown => ORANGE }
+}
+
+priv fn kind_color(tab: Tab, why: str) -> u32 {
+    if tab != Tab.Cleanable { return accent(tab) }
+    if why == "npm packages" { GREEN }
+    else if why == "Next.js build" || why == "Rust build" || why == "Xcode build data" || why == "CocoaPods" { ORANGE }
+    else if why == "app cache" || why == "download cache" || why == "logs" { BLUE }
+    else if why.starts_with("Python") { YELLOW }
+    else if why == "old installer" { PURPLE }
+    else if why == "videos" { PINK }
+    else if why == "pictures" { GREEN }
+    else if why == "audio files" { PURPLE }
+    else if why == "documents" { BLUE }
+    else if why == "archives" { ORANGE }
+    else { TEAL }
+}
+
+priv fn put(mut g: terminal.Grid, x: u64, y: u64, w: u64, text: str, s: terminal.Style) {
+    if y < g.rows && x < g.cols && w > 0u64 { let _ = terminal.put_str_clipped(mut g, x, y, w, text, s) }
+}
+
+priv fn band(mut g: terminal.Grid, y: u64, s: terminal.Style) {
+    if y < g.rows { terminal.clear_rect(mut g, terminal.rect(0u64, y, g.cols, 1u64), s) }
+}
+
+/// The end of a path is what identifies it, so a long one loses its start.
+pub fn keep_tail(text: str, width: u64) -> str {
+    if text.str_width() <= width { return text.clone() }
+    if width < 2u64 { return "" }
+    let from: u64 = text.len - (if text.len > width - 1u64 { width - 1u64 } else { text.len })
+    while from < text.len && !text.is_char_boundary(from) { from += 1u64 }
+    let tail: str = text[from..text.len].clone()
+    "…$tail"
+}
+
+/// Where the last two parts of a path begin: the project and the thing inside it.
+priv fn name_start(path: str) -> u64 {
+    let slashes: u64 = 0u64
+    let i: u64 = path.len
+    while i > 0u64 {
+        if path.byte(i - 1u64) == '/' { slashes += 1u64; if slashes == 2u64 { return i } }
+        i -= 1u64
+    }
+    0u64
+}
+
+priv fn paint_size_bar(mut g: terminal.Grid, x: u64, y: u64, part: u64, whole: u64, color: u32) {
+    let eighths: u64 = scale_ratio(part, whole, 64u64, true)
+    for i in 0..8u64 {
+        let fill: u64 = if eighths >= (i + 1u64) * 8u64 { 8u64 } else if eighths > i * 8u64 { eighths - i * 8u64 } else { 0u64 }
+        terminal.put_eighth_h(mut g, x + i, y, fill.to_u8(), cl_style(color, TRACK, false))
+    }
+}

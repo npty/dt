@@ -1,0 +1,50 @@
+/// Folders that grew between scans.
+namespace dt
+
+test "growth is compared with an earlier scan and names the deepest folder behind it" {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("dt-grow")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        std.sys.Fs.make_dir_all("$root/work/a/deep")?
+        std.sys.Fs.make_dir_all("$root/still")?
+        std.sys.write_text("$root/still/f", "s".repeat(100000u64))?
+        std.sys.write_text("$root/work/a/deep/f", "x".repeat(40000u64))?
+        let day = 86400i64
+        let first = growth_above(scan_now(root), root, 1000i64, 10000u64, 50000u64)
+        assert first.since == -1i64 && first.rows.len() == 0u64
+        std.sys.write_text("$root/work/a/deep/g", "y".repeat(400000u64))?
+        let tree = scan_now(root)
+        let next = growth_above(tree, root, 1000i64 + 2i64 * day, 10000u64, 50000u64)
+        assert next.since == 2i64 * day && next.change >= 400000i64
+        assert next.rows.len() == 1u64 && next.rows[0u64].path == "$root/work/a/deep" && next.rows[0u64].delta >= 400000u64
+        // Minutes later the comparison is still with the older scan, not the one just made.
+        let again = growth_above(tree, root, 1000i64 + 2i64 * day + 60i64, 10000u64, 50000u64)
+        assert again.since == 2i64 * day + 60i64 && again.rows.len() == 1u64
+        // A day on, the newer one takes its place and nothing has grown since it.
+        let later_on = growth_above(tree, root, 1000i64 + 4i64 * day, 10000u64, 50000u64)
+        assert later_on.since == 2i64 * day && later_on.rows.len() == 0u64
+
+        // Enter on a row opens that folder; it cannot be moved from here.
+        let c = Cleaner.new(Found { junk: [], big: [] }, [])
+        c.grown = [Grown { path: next.rows[0u64].path.clone(), bytes: next.rows[0u64].bytes, delta: next.rows[0u64].delta, node: next.rows[0u64].node }]
+        c.since = next.since; c.change = next.change
+        c.set_terminal(100u64, 30u64)
+        let br = BrowserState.new()
+        br.set_rows(30u64)
+        br.refresh(tree)
+        let _ = c.on_event(mut br, tree, press('7'))
+        let _ = c.on_event(mut br, tree, press('d'))
+        assert c.dialog == Dialog.None && c.picks.len() == 0u64
+        let scratch = std.bytes.Bytes.with_capacity(512u64)
+        let stats = ScanStats { files: 3u64, symlinks: 0u64, dirs: 5u64, errors: 0u64, excluded: 0u64, elapsed_ms: 1u64, done: true }
+        for size in [(40u64, 5u64), (60u64, 16u64), (80u64, 24u64), (140u64, 40u64)] {
+            let (cols, rows) = size
+            let g = terminal.new_grid(cols, rows)
+            c.set_terminal(cols, rows)
+            paint_cleaner(mut g, c, tree, br, stats, root, mut scratch)
+        }
+        let _ = c.on_event(mut br, tree, press(terminal.KEY_ENTER))
+        assert c.tab == Tab.Folders && tree.path_of(br.cur_dir) == "$root/work/a/deep"
+    }
+}

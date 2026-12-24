@@ -1,0 +1,119 @@
+/// Folders that grew since an earlier scan.
+namespace dt
+
+/// One folder that grew. `node` is missing on saved lists, which cannot be opened.
+pub struct Grown { path: str, bytes: u64, delta: u64, node: Option<NodeId> }
+
+/// `since` is the age of the scan compared against, or -1 when there is none yet.
+pub struct Growth { rows: Vec<Grown>, since: i64, change: i64 }
+
+pub const GROWTH_KEEP: u64 = 20_971_520u64
+
+pub const GROWTH_MIN: u64 = 104_857_600u64
+
+/// A saved scan this old becomes the one to compare with.
+priv const GROWTH_SETTLE_SECS: i64 = 72000i64
+
+priv struct Folder { id: NodeId, up: u64, path: str, bytes: u64 }
+
+priv struct Sizes { at: i64, of: std.Map<str, u64> }
+
+priv fn large_folders(tree: Tree, keep: u64) -> Vec<Folder> {
+    let out: Vec<Folder> = [Folder { id: ROOT_ID, up: 0u64, path: tree.root_path.clone(), bytes: tree.bytes_of(ROOT_ID, false) }]
+    let at: u64 = 0u64
+    while at < out.len() {
+        let kids: Vec<NodeId> = folders_in(tree, out[at].id)
+        for i in 0..kids.len() {
+            let bytes: u64 = tree.bytes_of(kids[i], false)
+            if bytes >= keep { out.push(Folder { id: kids[i], up: at, path: tree.path_of(kids[i]), bytes }) }
+        }
+        at += 1u64
+    }
+    out
+}
+
+priv fn sizes_file(home: str, root: str) -> str { "$home/Library/Caches/dt/${if root == home { "home" } else { "folder" }}.sizes" }
+
+priv fn load_sizes(file: str, root: str) -> Option<Sizes> needs { std.sys.Fs } {
+    let text: str = read_text_if_present(file) ?? ""
+    let f = text.split("\0")
+    if f.len() < 4u64 || f[0u64] != "dtsizes1" || f[1u64] != root { return .None }
+    let of: std.Map<str, u64> = std.Map.new()
+    let i: u64 = 3u64
+    let whole: bool = false
+    while i < f.len() {
+        if f[i] == "end" { whole = true; break }
+        if i + 1u64 >= f.len() { break }
+        of.insert(f[i].clone(), digits(f[i + 1u64]))
+        i += 2u64
+    }
+    if !whole { return .None }
+    .Some(Sizes { at: digits(f[2u64]).to_i64(), of })
+}
+
+priv fn write_sizes(file: str, root: str, folders: [Folder], at: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536u64)
+    out.push_str("dtsizes1"); out.push_byte(0u8)
+    out.push_str(root); out.push_byte(0u8)
+    out.push_u64(at.to_u64()); out.push_byte(0u8)
+    for i in 0..folders.len { out.push_str(folders[i].path); out.push_byte(0u8); out.push_u64(folders[i].bytes); out.push_byte(0u8) }
+    out.push_str("end"); out.push_byte(0u8)
+    std.sys.write_text("$file.new", bytes_to_str_lossy(out, 0u64, out.len()))?
+    std.sys.Fs.rename("$file.new", file)?
+}
+
+/// A parent is listed only for growth its listed children do not explain.
+priv fn compare(folders: [Folder], before: Sizes, least: u64) -> Vec<Grown> {
+    let covered: Vec<u64> = Vec.filled<u64>(folders.len, 0u64)
+    let rows: Vec<Grown> = []
+    let k: u64 = folders.len
+    while k > 1u64 {
+        k -= 1u64
+        let was: u64 = before.of.get_cloned(folders[k].path.clone()) ?? 0u64
+        let delta: u64 = if folders[k].bytes > was { folders[k].bytes - was } else { 0u64 }
+        let rest: u64 = if delta > covered[k] { delta - covered[k] } else { 0u64 }
+        let mine: u64 = covered[k]
+        if rest >= least && rest >= delta / 5u64 {
+            rows.push(Grown { path: folders[k].path.clone(), bytes: folders[k].bytes, delta, node: .Some(folders[k].id) })
+            mine = delta
+        }
+        covered[folders[k].up] = add_sat(covered[folders[k].up], mine)
+    }
+    rows.sort_unstable_by(|a: Grown, b: Grown| -> std.Ordering { b.delta.cmp(a.delta).then(a.path.cmp(b.path)) })
+    rows
+}
+
+pub fn growth(tree: Tree, home: str, now: i64) -> Growth needs { std.sys.Fs } { growth_above(tree, home, now, GROWTH_KEEP, GROWTH_MIN) }
+
+/// Starts a first baseline, or rotates it once it is old enough to compare with.
+priv fn keep_for_next_time(home: str, file: str, folders: [Folder], root: str, now: i64, had_recent: bool, settled: bool) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all("$home/Library/Caches/dt")?
+        if !had_recent { write_sizes(file, root, folders, now)? }
+        else if settled { std.sys.Fs.rename(file, "$file.old")?; write_sizes(file, root, folders, now)? }
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn growth_above(tree: Tree, home: str, now: i64, keep: u64, least: u64) -> Growth needs { std.sys.Fs } {
+    let root: str = tree.root_path.clone()
+    let file: str = sizes_file(home, root)
+    let folders: Vec<Folder> = large_folders(tree, keep)
+    let recent: Option<Sizes> = load_sizes(file, root)
+    let older: Option<Sizes> = load_sizes("$file.old", root)
+    let settled: bool = match recent { .Some(r) => now - r.at >= GROWTH_SETTLE_SECS, .None => false }
+    let had_recent: bool = recent.is_some()
+    let base: Option<Sizes> = if settled || older.is_none() { move recent } else { move older }
+    let out: Growth = match move base {
+        .Some(v) => {
+            let before: Sizes = move v
+            let was: u64 = before.of.get_cloned(root.clone()) ?? 0u64
+            Growth { rows: compare(folders.view_of(), before, least), since: if now > before.at { now - before.at } else { 0i64 },
+                change: tree.bytes_of(ROOT_ID, false).to_i64() - was.to_i64() }
+        },
+        .None => Growth { rows: [], since: -1i64, change: 0i64 },
+    }
+    // A convenience like the saved lists: if it cannot be written, there is just no comparison.
+    let _ = keep_for_next_time(home, file, folders.view_of(), root, now, had_recent, settled)
+    out
+}

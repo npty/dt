@@ -1,0 +1,82 @@
+/// The folding scan and its cancellation.
+namespace dt
+
+test "folding small files keeps every total, count and list the same" {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("dt-slim")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        build_home(root)?
+        for i in 0..40 {
+            std.sys.Fs.make_dir_all("$root/many/d$i")?
+            for f in 0..25 { std.sys.write_text("$root/many/d$i/f$f", "x")? }
+        }
+        std.sys.write_text("$root/Downloads/big.iso", "y".repeat(40000u64))?
+        std.os.symlink("notes.txt", "$root/Downloads/shortcut")?
+        let full = scan_now(root)
+        let .Ok(pair) = slim_scan(root, 20000u64) else { assert false; return }
+        let (slim, stats) = pair
+
+        assert folder_totals(slim) == folder_totals(full)
+        assert slim.file_count == full.file_count && slim.symlink_count == full.symlink_count
+        assert slim.dir_count == full.dir_count && stats.files == full.file_count
+        assert slim.nodes.len() + 900u64 < full.nodes.len()
+
+        let (now, lim) = later()
+        let big_lim = Limits { junk_min: 20000u64, big_min: 30000u64, old_secs: lim.old_secs, installer_secs: lim.installer_secs }
+        let Found { junk: fj, big: fb } = find_junk(full, root, now, big_lim)
+        let Found { junk: sj, big: sb } = find_junk(slim, root, now, big_lim)
+        assert names_of(root, sj.view_of()) == names_of(root, fj.view_of())
+        assert names_of(root, sb.view_of()) == names_of(root, fb.view_of())
+        assert names_of(root, sj.view_of()).len() > 0u64
+
+        // The grouped row cannot be sent to the Trash.
+        let c = Cleaner.new(Found { junk: [], big: [] }, [])
+        c.set_terminal(100u64, 30u64)
+        let br = BrowserState.new()
+        br.set_rows(30u64)
+        br.refresh(slim)
+        let _ = c.on_event(mut br, slim, press('4'))
+        br.pending_anchor_name = "many"
+        br.refresh(slim)
+        let _ = c.on_event(mut br, slim, press(terminal.KEY_ENTER))
+        br.pending_anchor_name = "d0"
+        br.refresh(slim)
+        let _ = c.on_event(mut br, slim, press(terminal.KEY_ENTER))
+        br.pending_anchor_name = "‹25 smaller files›"
+        br.refresh(slim)
+        let _ = c.on_event(mut br, slim, press('d'))
+        assert c.dialog == Dialog.None && c.picks.len() == 0u64
+        assert c.status.starts_with("grouped small files")
+    }
+}
+
+test "watching a scan gives the same result as scanning quietly" {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("dt-watch")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        build_home(root)?
+        let .Ok(quiet) = slim_scan(root, 0u64) else { assert false; return }
+        let .Ok(shown) = watched_scan(root, 0u64, "Scanning") else { assert false; return }
+        let (a, _) = quiet
+        let (b, stats) = shown
+        assert folder_totals(a) == folder_totals(b) && stats.done
+        assert watched_scan("$root/missing", 0u64, "Scanning") is .Err(_)
+    }
+}
+
+test "a cancelled scan stops and says so" {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("dt-cancel")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        build_home(root)?
+        let plan = scan_plan()
+        let prog = SlowProgress.new(plan.workers, std.perf.now_ns(), SLOW_SCAN_INTERVAL_NS, false)
+        SlowProgress.cancel(prog)
+        let out = walk_all(root, 0u64, plan, prog)
+        SlowProgress.close(move prog)
+        assert out is .Err(_)
+    }
+}

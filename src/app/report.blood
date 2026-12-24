@@ -1,0 +1,42 @@
+/// The plain-text lists printed by `--report`.
+namespace dt
+
+priv fn report_list(mut out: std.bytes.Bytes, title: str, items: [Junk], all: bool) {
+    let total: u64 = 0u64
+    for i in 0..items.len { total = add_sat(total, items[i].bytes) }
+    out.push_str("\n$title: ${items.len} item(s), ${format_bytes_str(total, false)}\n")
+    let top: u64 = if items.len > 25u64 && !all { 25u64 } else { items.len }
+    for i in 0..top {
+        let j: view Junk = items[i]
+        push_pad_left(mut out, format_bytes_str(j.bytes, false), 11u64)
+        out.push_str("  ${human_sanitize_str(j.path)}  (${j.why}${if j.has_git { ", git inside" } else { "" }}${if j.idle >= 0i64 { ", idle ${idle_text(j.idle)}" } else { "" }})\n")
+    }
+    if items.len > top { out.push_str("            and ${items.len - top} more\n") }
+}
+
+fn render_report(s_tree: Tree, stats: ScanStats, c: Cleaner, all: bool) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192u64)
+    out.push_str("Scanned ${human_sanitize_str(s_tree.root_path)}: ${format_bytes_str(s_tree.bytes_of(ROOT_ID, false), false)}, ${stats.files} files, ${stats.dirs} folders, ${stats.errors} unreadable, ${stats.elapsed_ms} ms\n")
+    report_list(mut out, "Cleanable", c.junk.view_of(), all)
+    report_list(mut out, "Big and old", c.big.view_of(), all)
+    report_list(mut out, "Unused apps", c.apps.view_of(), all)
+    out.push_str("\nSteam games: ${c.games.len()}\n")
+    for i in 0..c.games.len() {
+        let game: view Game = c.games[i]
+        push_pad_left(mut out, format_bytes_str(game.bytes, false), 11u64)
+        out.push_str("  ${human_sanitize_str(game.name)}  (${human_sanitize_str(game.place)}, last played: ${played_text(game.days_ago)})\n")
+    }
+    out.push_str("\nAI models: ${c.models.len()}\n")
+    for i in 0..c.models.len() {
+        let m: view Model = c.models[i]
+        push_pad_left(mut out, format_bytes_str(m.bytes, false), 11u64)
+        out.push_str("  ${human_sanitize_str(m.name)}  (${m.store}${if m.tags.len() > 1u64 { ", ${m.tags.len()} names" } else { "" }})\n")
+    }
+    out.push_str("\n${growth_title(c.since, c.change)}\n")
+    for i in 0..c.grown.len() {
+        push_pad_left(mut out, "+${format_bytes_str(c.grown[i].delta, false)}", 11u64)
+        out.push_str("  ${human_sanitize_str(c.grown[i].path)}\n")
+    }
+    out.push_str("\nNothing was moved.\n")
+    out
+}

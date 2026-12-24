@@ -1,0 +1,44 @@
+/// What `dt` asks of macOS: last-used dates, and no iCloud downloads.
+namespace dt
+
+pub extern service Rename {
+    fn exclusive(from: std.ffi.CStr, to: std.ffi.CStr, flags: u32) -> i32 = "renamex_np";
+}
+
+pub extern service CoreFoundation {
+    fn string(alloc: Option<std.ffi.Ptr<u8>>, text: std.ffi.CStr, encoding: u32) -> Option<std.ffi.Ptr<u8>> = "CFStringCreateWithCString";
+    fn seconds(date: std.ffi.Ptr<u8>) -> f64 = "CFDateGetAbsoluteTime";
+    fn release(obj: std.ffi.Ptr<u8>) = "CFRelease";
+    fn item(alloc: Option<std.ffi.Ptr<u8>>, path: std.ffi.Ptr<u8>) -> Option<std.ffi.Ptr<u8>> = "MDItemCreate";
+    fn attribute(item: std.ffi.Ptr<u8>, name: std.ffi.Ptr<u8>) -> Option<std.ffi.Ptr<u8>> = "MDItemCopyAttribute";
+}
+
+pub extern service IoPolicy {
+    fn set(kind: i32, scope: i32, policy: i32) -> i32 = "setiopolicy_np";
+    fn get(kind: i32, scope: i32) -> i32 = "getiopolicy_np";
+}
+
+priv const UTF8: u32 = 0x08000100
+
+/// Seconds between 1970-01-01 and Apple's 2001-01-01 epoch.
+priv const APPLE_EPOCH: i64 = 978307200
+
+pub fn spotlight_date(path: str, attribute: str) -> Option<i64> needs { CoreFoundation } fails { std.Malformed } {
+    provide { std.mem.Arena } {
+        let cpath = CoreFoundation.string(.None, std.ffi.CStr.from_str(path)?, UTF8)?
+        defer CoreFoundation.release(cpath)
+        let item = CoreFoundation.item(.None, cpath)?
+        defer CoreFoundation.release(item)
+        let key = CoreFoundation.string(.None, std.ffi.CStr.from_str(attribute)?, UTF8)?
+        defer CoreFoundation.release(key)
+        let date = CoreFoundation.attribute(item, key)?
+        defer CoreFoundation.release(date)
+        .Some(CoreFoundation.seconds(date).to_i64() + APPLE_EPOCH)
+    }
+}
+
+/// Stop this process from downloading iCloud placeholders while it scans.
+pub fn never_download() -> bool needs { IoPolicy } {
+    let _ = IoPolicy.set(3, 0, 1)
+    IoPolicy.get(3, 0) == 1
+}

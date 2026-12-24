@@ -1,0 +1,163 @@
+/// The lists of the last scan, saved so the screen can open at once.
+namespace dt
+
+/// Where saved lists come from and how old they are.
+pub struct Cached { root: str, total: u64, age: i64 }
+
+priv const MAGIC: str = "dt1"
+
+priv const END: str = "end"
+
+priv fn field(mut out: std.bytes.Bytes, text: str) {
+    out.push_str(text)
+    out.push_byte(0u8)
+}
+
+priv fn number(mut out: std.bytes.Bytes, n: u64) {
+    out.push_u64(n)
+    out.push_byte(0u8)
+}
+
+priv fn save_items(mut out: std.bytes.Bytes, tag: str, items: [Junk]) {
+    for i in 0..items.len {
+        if items[i].gone { continue }
+        field(mut out, tag)
+        number(mut out, items[i].bytes)
+        number(mut out, if items[i].mtime > 0i64 { items[i].mtime.to_u64() } else { 0u64 })
+        number(mut out, if items[i].has_git { 1u64 } else { 0u64 })
+        field(mut out, items[i].why)
+        field(mut out, items[i].path)
+        if items[i].idle >= 0i64 { number(mut out, items[i].idle.to_u64()) } else { field(mut out, "-") }
+    }
+}
+
+pub fn cache_file(home: str, root: str) -> str { "$home/Library/Caches/dt/${if root == home { "home" } else { "folder" }}.last" }
+
+pub fn save_lists(places: Places, root: str, c: Cleaner, total: u64, at: i64)
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16384u64)
+    field(mut out, MAGIC)
+    field(mut out, root)
+    field(mut out, places.apps)
+    number(mut out, at.to_u64())
+    number(mut out, total)
+    save_items(mut out, "J", c.junk.view_of())
+    save_items(mut out, "B", c.big.view_of())
+    save_items(mut out, "A", c.apps.view_of())
+    for i in 0..c.games.len() {
+        field(mut out, "G")
+        number(mut out, c.games[i].bytes)
+        match c.games[i].days_ago { .Some(d) => number(mut out, d.to_u64()), .None => field(mut out, "-") }
+        field(mut out, c.games[i].name)
+        field(mut out, c.games[i].place)
+    }
+    for i in 0..c.models.len() {
+        field(mut out, "M")
+        number(mut out, c.models[i].bytes)
+        if c.models[i].days >= 0i64 { number(mut out, c.models[i].days.to_u64()) } else { field(mut out, "-") }
+        field(mut out, c.models[i].name)
+        field(mut out, c.models[i].store)
+        field(mut out, c.models[i].place)
+        number(mut out, c.models[i].tags.len())
+        for t in 0..c.models[i].tags.len() { field(mut out, c.models[i].tags[t]) }
+    }
+    if c.since >= 0i64 {
+        field(mut out, "S")
+        number(mut out, c.since.to_u64())
+        field(mut out, if c.change < 0i64 { "-" } else { "+" })
+        number(mut out, if c.change < 0i64 { (0i64 - c.change).to_u64() } else { c.change.to_u64() })
+    }
+    for i in 0..c.grown.len() {
+        field(mut out, "W")
+        number(mut out, c.grown[i].bytes)
+        number(mut out, c.grown[i].delta)
+        field(mut out, c.grown[i].path)
+    }
+    field(mut out, END)
+    std.sys.Fs.make_dir_all("${places.home}/Library/Caches/dt")?
+    let file: str = cache_file(places.home, root)
+    // Written aside and renamed, so a quit half way leaves the older lists whole.
+    std.sys.write_text("$file.new", bytes_to_str_lossy(out, 0u64, out.len()))?
+    std.sys.Fs.rename("$file.new", file)?
+}
+
+pub fn load_lists(places: Places, root: str, now: i64) -> Option<Cleaner> needs { std.sys.Fs } {
+    let text: str = read_text_if_present(cache_file(places.home, root)) ?? ""
+    let f = text.split("\0")
+    let n: u64 = f.len()
+    if n < 7u64 || f[0u64] != MAGIC || f[1u64] != root || f[2u64] != places.apps { return .None }
+    let at: i64 = digits(f[3u64]).to_i64()
+    let age: i64 = if now > at { now - at } else { 0i64 }
+    let junk: Vec<Junk> = []
+    let big: Vec<Junk> = []
+    let apps: Vec<Junk> = []
+    let games: Vec<Game> = []
+    let models: Vec<Model> = []
+    let grown: Vec<Grown> = []
+    let since: i64 = -1i64
+    let change: i64 = 0i64
+    let i: u64 = 5u64
+    let whole: bool = false
+    while i < n {
+        let tag: str = f[i].clone()
+        if tag == END { whole = true; break }
+        if tag == "G" {
+            if i + 4u64 >= n { break }
+            let days: Option<i64> = if f[i + 2u64] == "-" { .None } else { .Some(digits(f[i + 2u64]).to_i64() + age / 86400i64) }
+            games.push(Game { name: f[i + 3u64].clone(), bytes: digits(f[i + 1u64]), days_ago: days, place: f[i + 4u64].clone() })
+            i += 5u64
+            continue
+        }
+        if tag == "M" {
+            if i + 6u64 >= n { break }
+            let count: u64 = digits(f[i + 6u64])
+            if i + 6u64 + count >= n { break }
+            let tags: Vec<str> = []
+            for t in 0..count { tags.push(f[i + 7u64 + t].clone()) }
+            let days: i64 = if f[i + 2u64] == "-" { -1i64 } else { digits(f[i + 2u64]).to_i64() + age / 86400i64 }
+            models.push(Model { name: f[i + 3u64].clone(), bytes: digits(f[i + 1u64]), days, store: f[i + 4u64].clone(), place: f[i + 5u64].clone(), tags })
+            i += 7u64 + count
+            continue
+        }
+        if tag == "S" {
+            if i + 3u64 >= n { break }
+            since = digits(f[i + 1u64]).to_i64() + age
+            let size: i64 = digits(f[i + 3u64]).to_i64()
+            change = if f[i + 2u64] == "-" { 0i64 - size } else { size }
+            i += 4u64
+            continue
+        }
+        if tag == "W" {
+            if i + 3u64 >= n { break }
+            grown.push(Grown { path: f[i + 3u64].clone(), bytes: digits(f[i + 1u64]), delta: digits(f[i + 2u64]), node: .None })
+            i += 4u64
+            continue
+        }
+        if i + 6u64 >= n { break }
+        let item: Junk = Junk {
+            node: NodeId { raw: 0u32 }, path: f[i + 5u64].clone(), bytes: digits(f[i + 1u64]),
+            mtime: digits(f[i + 2u64]).to_i64(), why: f[i + 4u64].clone(), has_git: f[i + 3u64] == "1",
+            idle: if f[i + 6u64] == "-" { -1i64 } else { digits(f[i + 6u64]).to_i64() + age / 86400i64 },
+        }
+        if tag == "J" { junk.push(move item) } else if tag == "B" { big.push(move item) } else if tag == "A" { apps.push(move item) } else { break }
+        i += 7u64
+    }
+    if !whole { return .None }
+    let c: Cleaner = Cleaner.new(Found { junk, big }, move apps)
+    c.games = move games
+    c.models = move models
+    c.grown = move grown
+    c.since = since
+    c.change = change
+    c.home = places.home.clone()
+    c.cached = .Some(Cached { root: root.clone(), total: digits(f[4u64]), age })
+    .Some(move c)
+}
+
+pub fn age_text(secs: i64) -> str {
+    if secs < 60i64 { "just now" }
+    else if secs < 3600i64 { "${secs / 60i64} min ago" }
+    else if secs < 86400i64 { "${secs / 3600i64} h ago" }
+    else { "${secs / 86400i64} d ago" }
+}

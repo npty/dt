@@ -1,0 +1,96 @@
+/// Scan settings, statistics and stat helpers. From Blood's `bdu`.
+namespace dt
+
+pub const STAT_FLAGS: i32 = if std.os.target_os() == 1u8 { std.os.AT_SYMLINK_NOFOLLOW | std.os.AT_REALDEV } else { std.os.AT_SYMLINK_NOFOLLOW }
+
+pub const STATX_FLAGS: i32 = std.os.AT_SYMLINK_NOFOLLOW | std.os.AT_STATX_DONT_SYNC
+
+pub const DENT_BUF_BYTES: u64 = 32768u64
+
+pub const DARWIN_UF_COMPRESSED: u32 = 0x0000_0020u32
+
+pub const DARWIN_SF_FIRMLINK: u32 = 0x0080_0000u32
+
+pub const DARWIN_SF_DATALESS: u32 = 0x4000_0000u32
+
+pub const CACHEDIR_SIG: str = "Signature: 8a477f597d28d172789f06886806bc55"
+
+@derive(Copy)
+pub struct RawEntry {
+    name_off: u32, name_len: u16, kind: EntryKind, exclude: ExcludeKind,
+    dsize: u64, asize: u64, dev: u64, ino: u64, nlink: u32, mtime: i64,
+    read_err: bool, flags_extra: u16, child_ticket: u32 = 0u32, errno_code: i32 = 0,
+}
+
+@derive(Copy)
+pub struct RawDirMeta {
+    own_dsize: u64, own_asize: u64, dev: u64, mtime: i64,
+    read_err: bool, flags_extra: u16 = 0u16, has_own: bool = false, errno_code: i32 = 0,
+    ino: u64 = 0u64,
+}
+
+pub struct ScanOpts {
+    one_file_system: bool, exclude_caches: bool, exclude_kernfs: bool,
+    threads: u64 = 0u64, excludes: Vec<walk.Glob>, force_dt_unknown: bool = false,
+    show_progress: bool = false, kern_dev: Option<u64> = .None,
+    count_links: bool = false, deref: bool = false, deref_args: bool = false,
+    track_inodes: bool = false,
+    stat_workers: u64 = 1u64,
+}
+
+pub fn ScanOpts.default() -> ScanOpts {
+    ScanOpts { one_file_system: false, exclude_caches: false, exclude_kernfs: false, threads: 0u64, excludes: [], force_dt_unknown: false, show_progress: false, kern_dev: .None, count_links: false, deref: false, deref_args: false, track_inodes: false, stat_workers: 1u64 }
+}
+
+pub fn scan_threads(opts: ScanOpts) -> u64 { if opts.deref { 1u64 } else { opts.threads } }
+
+pub fn ScanOpts.clone_opts(s: ScanOpts) -> ScanOpts {
+    ScanOpts { one_file_system: s.one_file_system, exclude_caches: s.exclude_caches, exclude_kernfs: s.exclude_kernfs, threads: s.threads, excludes: s.excludes.clone(), force_dt_unknown: s.force_dt_unknown, show_progress: s.show_progress, kern_dev: s.kern_dev, count_links: s.count_links, deref: s.deref, deref_args: s.deref_args, track_inodes: s.track_inodes, stat_workers: s.stat_workers }
+}
+
+@derive(Copy)
+pub struct ScanStats { files: u64, symlinks: u64, dirs: u64, errors: u64, excluded: u64, elapsed_ms: u64, done: bool }
+
+@inline
+pub fn mode_to_kind(mode: u16) -> EntryKind {
+    let ft: u16 = mode & 0xF000u16
+    if ft == 0x8000u16 { EntryKind.File } else if ft == 0x4000u16 { EntryKind.Dir }
+    else if ft == 0xA000u16 { EntryKind.Symlink } else { EntryKind.Other }
+}
+
+@inline
+pub fn dtype_to_kind(dtype: u8) -> EntryKind {
+    if dtype == 8u8 { EntryKind.File } else if dtype == 4u8 { EntryKind.Dir }
+    else if dtype == 10u8 { EntryKind.Symlink } else { EntryKind.Other }
+}
+
+@inline
+priv fn entry_kind_of_file_kind(kind: std.sys.FileKind) -> EntryKind {
+    match kind {
+        std.sys.FileKind.File => EntryKind.File,
+        std.sys.FileKind.Dir => EntryKind.Dir,
+        std.sys.FileKind.Symlink => EntryKind.Symlink,
+        std.sys.FileKind.Other => EntryKind.Other,
+    }
+}
+
+pub fn darwin_stat_extra_flags(flags: u32) -> u16 {
+    (if (flags & DARWIN_SF_DATALESS) != 0u32 { FLAG_DATALESS } else { 0u16 })
+        | (if (flags & DARWIN_UF_COMPRESSED) != 0u32 { FLAG_COMPRESSED } else { 0u16 })
+}
+
+priv fn is_darwin_firmlink(st_flags: u32, one_file_system: bool) -> bool { one_file_system && (st_flags & DARWIN_SF_FIRMLINK) != 0u32 }
+
+@inline pub fn is_other_fs(one_file_system: bool, entry_dev: u64, root_dev: u64) -> bool { one_file_system && entry_dev != root_dev }
+@inline pub fn u64_blocks_to_disk_bytes(bu: u64) -> u64 { if bu > std.u64.MAX / 512u64 { std.u64.MAX } else { bu * 512u64 } }
+pub fn blocks_to_disk_bytes(b: i64) -> u64 { if b <= 0i64 { 0u64 } else { u64_blocks_to_disk_bytes(b.to_u64()) } }
+
+pub fn stat_disk_bytes(st: std.sys.CStat) -> u64 { blocks_to_disk_bytes(std.sys.stat_blocks(st)) }
+
+pub fn stat_apparent_bytes(st: std.sys.CStat) -> u64 { let sz: i64 = std.sys.stat_size(st); if sz > 0i64 { sz.to_u64() } else { 0u64 } }
+
+pub fn clamp_nlink_u32(nl: u64) -> u32 { if nl == 0u64 { 1u32 } else if nl > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { nl.to_u32() } }
+
+pub fn stat_extra_flags(st: std.sys.CStat) -> u16 {
+    if std.os.target_os() == 1u8 { darwin_stat_extra_flags(std.sys.stat_flags(st)) } else { 0u16 }
+}

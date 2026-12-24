@@ -2,30 +2,44 @@
 BLOOD = ../.toolchain/toolchains/v0.0.19/blood
 PREFIX ?= $(HOME)/.local/bin
 
-.PHONY: toolchain build test e2e check run install clean
+.PHONY: help toolchain build test lint e2e check run install uninstall demo clean
 
-toolchain:
+help: ## List the targets
+	@grep -E '^[a-z0-9]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  make %-10s %s\n", $$1, $$2}'
+
+toolchain: ## Fetch the pinned Blood toolchain into .toolchain/
 	@sh scripts/setup-toolchain.sh
 
-build: toolchain
+build: toolchain ## Release build at bin/dt
 	@mkdir -p bin
-	cd src && $(BLOOD) build bdu.main --release -o ../bin/dt
+	@rm -f bin/dt
+	cd src && $(BLOOD) build dt.main --release -o ../bin/dt
 
-test: toolchain
+test: toolchain ## Unit tests
 	cd src && $(BLOOD) test
 
-e2e: build
+lint: toolchain ## Blood's linter
+	cd src && $(BLOOD) lint .
+
+e2e: build ## Drive bin/dt against a throwaway home folder
 	python3 -I scripts/e2e.py bin/dt
 
-# `test` alone does not type-check the startup code; `check` also builds and drives the program.
-check: test e2e
+# `test` alone does not type-check the startup code, hence the build behind `e2e`.
+check: test lint e2e ## Everything that must pass before a change is done
 
-run: build
+run: build ## Build and run
 	./bin/dt
 
-install: build
+install: build ## Put dt in PREFIX (default ~/.local/bin)
 	mkdir -p "$(PREFIX)"
 	cp bin/dt "$(PREFIX)/dt.new" && mv -f "$(PREFIX)/dt.new" "$(PREFIX)/dt"
 
-clean:
+uninstall: ## Remove dt and its saved lists
+	rm -f "$(PREFIX)/dt"
+	rm -rf "$(HOME)/Library/Caches/dt"
+
+demo: build ## Re-record the screenshots and demo video (needs ffmpeg)
+	python3 -I scripts/demo.py bin/dt docs/media
+
+clean: ## Remove build output and caches
 	rm -rf bin src/.blood

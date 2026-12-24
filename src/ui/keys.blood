@@ -1,0 +1,256 @@
+/// Keys: one handler per context.
+namespace dt
+
+const TABS: [Tab; 7] = [Tab.Cleanable, Tab.Big, Tab.Apps, Tab.Folders, Tab.Games, Tab.Models, Tab.Grown]
+
+priv fn pressed(ev: terminal.Event) -> Option<(u32, u8)> {
+    match ev {
+        terminal.Event.Key { code, mods, kind, .. } => if kind == terminal.KEY_RELEASE { .None } else { .Some((code, mods)) },
+        _ => .None,
+    }
+}
+
+priv fn is_interrupt(code: u32, mods: u8) -> bool { (mods & terminal.MOD_CTRL) != 0u8 && (code == 99u32 || code == 100u32) }
+
+fn Cleaner.follow(mut c: Cleaner) {
+    let total: u64 = c.shown().len()
+    let view: u64 = if c.rows > 4u64 { c.rows - 4u64 } else { 1u64 }
+    if total == 0u64 { c.cursor = 0u64; c.scroll = 0u64; return }
+    if c.cursor >= total { c.cursor = total - 1u64 }
+    if c.cursor < c.scroll { c.scroll = c.cursor } else if c.cursor >= c.scroll + view { c.scroll = c.cursor - view + 1u64 }
+}
+
+pub fn Cleaner.set_terminal(mut c: Cleaner, cols: u64, rows: u64) { c.cols = cols; c.rows = rows; c.follow() }
+
+priv fn Cleaner.to_top(mut c: Cleaner) { c.cursor = 0u64; c.scroll = 0u64 }
+
+priv fn Cleaner.go(mut c: Cleaner, tab: Tab) { c.tab = tab; c.to_top(); c.status = "" }
+
+/// A dialog must be readable in full. Says so in the status line when the window is too small.
+priv fn Cleaner.has_room(mut c: Cleaner, purpose: str) -> bool {
+    if c.cols >= DIALOG_MIN_COLS && c.rows >= DIALOG_MIN_ROWS { return true }
+    c.status = "make the window bigger to $purpose (${DIALOG_MIN_COLS}x${DIALOG_MIN_ROWS})"
+    false
+}
+
+priv fn Cleaner.switch_tab(mut c: Cleaner, code: u32, ev: terminal.Event) -> bool {
+    let digits: [u32; 7] = ['1', '2', '3', '4', '5', '6', '7']
+    for i in 0..7u64 {
+        if ev.types(digits[i]) { c.go(TABS[i]); return true }
+    }
+    if code != terminal.KEY_TAB { return false }
+    let at: u64 = for i in 0..7u64 { if TABS[i] == c.tab { break i } } else { 0u64 }
+    c.go(TABS[(at + 1u64) % 7u64])
+    true
+}
+
+priv fn Cleaner.move_cursor(mut c: Cleaner, code: u32, ev: terminal.Event) -> bool {
+    let page: u64 = if c.rows > 5u64 { c.rows - 5u64 } else { 1u64 }
+    if ev.types('j') || code == terminal.KEY_DOWN { c.cursor += 1u64 }
+    else if ev.types('k') || code == terminal.KEY_UP { c.cursor = if c.cursor > 0u64 { c.cursor - 1u64 } else { 0u64 } }
+    else if code == terminal.KEY_PAGE_DOWN { c.cursor += page }
+    else if code == terminal.KEY_PAGE_UP { c.cursor = if c.cursor > page { c.cursor - page } else { 0u64 } }
+    else { return false }
+    true
+}
+
+priv fn Cleaner.filter_key(mut c: Cleaner, code: u32, ev: terminal.Event) -> bool {
+    if c.tab != Tab.Cleanable { return false }
+    if ev.types('f') { c.open_kind_picker(); return true }
+    if code == terminal.KEY_ESCAPE && c.kind.len > 0u64 { c.kind = ""; c.to_top(); return true }
+    false
+}
+
+priv fn Cleaner.open_kind_picker(mut c: Cleaner) {
+    if !c.has_room("pick a type") { return }
+    let kinds: Vec<KindRow> = c.kinds()
+    c.pick_at = 0u64
+    for k in 0..kinds.len() { if kinds[k].name == c.kind { c.pick_at = k + 1u64 } }
+    c.dialog = Dialog.PickKind
+}
+
+priv fn Cleaner.open_file_type_picker(mut c: Cleaner, br: BrowserState, tree: Tree) {
+    if !c.has_room("pick a type") { return }
+    c.types = type_totals(tree, br.cur_dir)
+    c.pick_at = 0u64
+    for k in 0..c.types.len() { if c.types[k].name == br.only_name { c.pick_at = k + 1u64 } }
+    c.dialog = Dialog.PickFileType
+}
+
+priv fn Cleaner.open_model(mut c: Cleaner) {
+    if c.cursor >= c.models.len() || !c.has_room("read this") { return }
+    c.info = model_help(c.models[c.cursor], c.home)
+    c.dialog = Dialog.ModelInfo
+}
+
+/// Row 0 of a picker is "All", rows 1..=`count` are the types. Returns the chosen row.
+priv fn Cleaner.picker_key(mut c: Cleaner, count: u64, code: u32, ev: terminal.Event) -> Option<u64> {
+    if ev.types('j') || code == terminal.KEY_DOWN { if c.pick_at < count { c.pick_at += 1u64 } }
+    else if ev.types('k') || code == terminal.KEY_UP { if c.pick_at > 0u64 { c.pick_at -= 1u64 } }
+    else if code == terminal.KEY_ENTER || ev.types(' ') {
+        c.dialog = Dialog.None
+        return .Some(if c.pick_at <= count { c.pick_at } else { 0u64 })
+    } else if code == terminal.KEY_ESCAPE || ev.types('q') || ev.types('f') { c.dialog = Dialog.None }
+    .None
+}
+
+priv fn Cleaner.on_kind_key(mut c: Cleaner, code: u32, ev: terminal.Event) {
+    let kinds: Vec<KindRow> = c.kinds()
+    if c.picker_key(kinds.len(), code, ev) is .Some(row) {
+        c.kind = if row > 0u64 { kinds[row - 1u64].name.clone() } else { "" }
+        c.to_top()
+        c.follow()
+    }
+}
+
+priv fn Cleaner.on_file_type_key(mut c: Cleaner, mut br: BrowserState, tree: Tree, code: u32, ev: terminal.Event) {
+    if c.picker_key(c.types.len(), code, ev) is .Some(row) {
+        br.show_type(tree, if row > 0u64 { c.types[row - 1u64].name.clone() } else { "" })
+    }
+}
+
+priv fn Cleaner.cancel(mut c: Cleaner) {
+    c.dialog = Dialog.None
+    c.picks = []
+    c.status = "cancelled"
+}
+
+/// A key while a dialog is open. Only `y` (and `Y` for git projects) leads to a move.
+priv fn Cleaner.on_dialog_key(mut c: Cleaner, mut br: BrowserState, tree: Tree, code: u32, ev: terminal.Event) -> Action {
+    match c.dialog {
+        Dialog.Help | Dialog.ModelInfo => { c.dialog = Dialog.None },
+        Dialog.PickKind => c.on_kind_key(code, ev),
+        Dialog.PickFileType => c.on_file_type_key(mut br, tree, code, ev),
+        Dialog.ConfirmMove => {
+            if !ev.types('y') { c.cancel(); return Action.None }
+            if for i in 0..c.picks.len() { if c.picks[i].has_git { break true } } else { false } {
+                c.dialog = Dialog.ConfirmGit
+                return Action.None
+            }
+            c.dialog = Dialog.None
+            return Action.Move
+        },
+        Dialog.ConfirmGit => {
+            if !ev.types('Y') { c.cancel(); return Action.None }
+            c.dialog = Dialog.None
+            return Action.Move
+        },
+        Dialog.None => (),
+    }
+    Action.None
+}
+
+priv fn Cleaner.confirm(mut c: Cleaner, move picks: Vec<Pick>) {
+    if picks.len() == 0u64 { c.status = "nothing marked: press space on a row first"; return }
+    if !c.has_room("confirm") { return }
+    c.picks = move picks
+    c.dialog = Dialog.ConfirmMove
+}
+
+/// The screen over saved lists: views and cursor work, nothing that changes anything does.
+pub fn Cleaner.on_preview_event(mut c: Cleaner, ev: terminal.Event) -> Action {
+    let (code, mods) = match pressed(ev) { .Some(key) => key, .None => return Action.None }
+    if is_interrupt(code, mods) { return Action.Quit }
+    if c.dialog == Dialog.Help || c.dialog == Dialog.ModelInfo { c.dialog = Dialog.None; return Action.None }
+    if c.dialog == Dialog.PickKind { c.on_kind_key(code, ev); return Action.None }
+    c.status = ""
+    if c.switch_tab(code, ev) || c.filter_key(code, ev) { return Action.None }
+    if ev.types('q') || code == terminal.KEY_ESCAPE { return Action.Quit }
+    if ev.types('?') { c.dialog = Dialog.Help; return Action.None }
+    if c.tab == Tab.Models && code == terminal.KEY_ENTER { c.open_model(); return Action.None }
+    if !c.move_cursor(code, ev) { c.status = "view only: marking and moving work when the refresh finishes" }
+    c.follow()
+    Action.None
+}
+
+pub fn Cleaner.on_event(mut c: Cleaner, mut br: BrowserState, tree: Tree, ev: terminal.Event) -> Action {
+    if ev is terminal.Event.Mouse { .. } {
+        if c.tab == Tab.Folders && c.dialog == Dialog.None { let _ = br.on_event(tree, ev) }
+        return Action.None
+    }
+    let (code, mods) = match pressed(ev) { .Some(key) => key, .None => return Action.None }
+    if is_interrupt(code, mods) { return Action.Quit }
+    if c.dialog != Dialog.None { return c.on_dialog_key(mut br, tree, code, ev) }
+    // While the folder filter is being typed every key belongs to it.
+    if c.tab == Tab.Folders && (br.modal is Modal.Filter) { let _ = br.on_event(tree, ev); return Action.None }
+
+    c.status = ""
+    if c.switch_tab(code, ev) { return Action.None }
+    if ev.types('q') { return Action.Quit }
+    if ev.types('u') { return Action.Undo }
+    if ev.types('r') { return Action.Rescan }
+    if ev.types('?') { c.dialog = Dialog.Help; return Action.None }
+    if c.tab == Tab.Folders { c.on_folder_key(mut br, tree, code, ev) } else { c.on_list_key(mut br, tree, code, ev) }
+}
+
+priv fn Cleaner.on_folder_key(mut c: Cleaner, mut br: BrowserState, tree: Tree, code: u32, ev: terminal.Event) -> Action {
+    if ev.types('f') { c.open_file_type_picker(br, tree); return Action.None }
+    // Esc drops a typed name filter first, then the file type, and only then quits.
+    if code == terminal.KEY_ESCAPE && br.filter.len == 0u64 && br.only.len() > 0u64 { br.show_type(tree, ""); return Action.None }
+    if ev.types('d') { c.confirm_selected(br, tree); return Action.None }
+    match br.on_event(tree, ev) {
+        UiAction.Quit => Action.Quit,
+        UiAction.ClimbParent => { c.status = "to go higher, start dt with that folder"; Action.None },
+        UiAction.None => Action.None,
+    }
+}
+
+priv fn Cleaner.confirm_selected(mut c: Cleaner, br: BrowserState, tree: Tree) {
+    let id: NodeId = match br.selected_node() { .Some(found) => found, .None => { c.status = "move to a file or folder first"; return } }
+    // The grouped row is a total, not a file.
+    if tree.nodes[id.raw.to_u64()].flags.has(FLAG_REST) { c.status = "grouped small files: start dt --every-file to see each one"; return }
+    // The row shows one type's size, but moving a folder would take everything in it.
+    if br.only.len() > 0u64 && tree.is_dir(id) { c.status = "this folder holds more than ${br.only_name}: press Esc first to move all of it"; return }
+    c.confirm([Pick { path: tree.path_of(id), bytes: tree.bytes_of(id, false), has_git: contains_git(tree, id), node: .Some(id) }])
+}
+
+priv fn Cleaner.on_list_key(mut c: Cleaner, mut br: BrowserState, tree: Tree, code: u32, ev: terminal.Event) -> Action {
+    if c.filter_key(code, ev) { return Action.None }
+    if code == terminal.KEY_ESCAPE { return Action.Quit }
+    let acts: bool = ev.types(' ') || ev.types('d') || code == terminal.KEY_ENTER
+    match c.tab {
+        // Games and models are never moved by dt: their own tools know what belongs to one.
+        Tab.Games => if acts {
+            if c.cursor < c.games.len() { c.status = uninstall_hint(c.games[c.cursor]) }
+            return Action.None
+        },
+        Tab.Models => if acts { c.open_model(); return Action.None },
+        Tab.Grown => {
+            if code == terminal.KEY_ENTER { c.open_grown(mut br, tree); return Action.None }
+            if acts { c.status = "press Enter to open the folder, then act there"; return Action.None }
+        },
+        Tab.Cleanable | Tab.Big | Tab.Apps | Tab.Folders => (),
+    }
+    if c.move_cursor(code, ev) { c.follow(); return Action.None }
+    if ev.types(' ') { c.toggle_mark() }
+    else if ev.types('d') { c.confirm_marked() }
+    c.follow()
+    Action.None
+}
+
+priv fn Cleaner.open_grown(mut c: Cleaner, mut br: BrowserState, tree: Tree) {
+    if c.cursor >= c.grown.len() { return }
+    if c.grown[c.cursor].node is .Some(id) {
+        c.go(Tab.Folders)
+        br.open_folder(tree, id)
+    }
+}
+
+priv fn Cleaner.toggle_mark(mut c: Cleaner) {
+    let rows: Vec<u64> = c.shown()
+    if c.cursor >= rows.len() { return }
+    let i: u64 = rows[c.cursor]
+    match c.tab {
+        Tab.Cleanable => toggle(mut c.junk, i), Tab.Big => toggle(mut c.big, i),
+        Tab.Apps => toggle(mut c.apps, i), Tab.Folders | Tab.Games | Tab.Models | Tab.Grown => (),
+    }
+    c.cursor += 1u64
+}
+
+priv fn Cleaner.confirm_marked(mut c: Cleaner) {
+    let picks: Vec<Pick> = match c.tab {
+        Tab.Cleanable => picks_of(c.junk.view_of(), true, c.kind), Tab.Big => picks_of(c.big.view_of(), true, ""),
+        Tab.Apps => picks_of(c.apps.view_of(), false, ""), Tab.Folders | Tab.Games | Tab.Models | Tab.Grown => [],
+    }
+    c.confirm(move picks)
+}

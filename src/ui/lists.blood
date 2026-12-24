@@ -1,0 +1,189 @@
+/// Painting of the list views.
+namespace dt
+
+priv fn paint_list(mut g: terminal.Grid, c: Cleaner, items: [Junk], home: str, empty: str) {
+    let wide: bool = g.cols >= 90u64
+    let typed: bool = g.cols >= 70u64
+    let aged: bool = typed && c.tab == Tab.Cleanable
+    let why_w: u64 = if !typed { 0u64 } else if aged && g.cols < 100u64 { 24u64 } else { 28u64 }
+    let idle_w: u64 = if aged { 6u64 } else { 0u64 }
+    let path_x: u64 = if wide { 27u64 } else { 17u64 }
+    let path_w: u64 = g.cols - path_x - why_w - idle_w - 1u64
+    let why_x: u64 = g.cols - why_w
+    let head = cl_style(MUTED, CHROME, true)
+    band(mut g, 2u64, head)
+    put(mut g, 12u64, 2u64, 4u64, "SIZE", head)
+    if c.tab == Tab.Cleanable && c.kind.len > 0u64 {
+        let total: u64 = 0u64
+        for i in 0..items.len { if !items[i].gone && of_kind(items[i], c.kind) { total = add_sat(total, items[i].bytes) } }
+        put(mut g, path_x, 2u64, path_w, "ONLY ${c.kind} · ${format_bytes_str(total, false)} · esc: all", cl_style(AMBER, CHROME, true))
+    } else { put(mut g, path_x, 2u64, path_w, "ITEM", head) }
+    if typed { put(mut g, why_x, 2u64, why_w, if c.tab == Tab.Cleanable { "TYPE" } else { "WHY" }, head) }
+    if aged { put(mut g, why_x - idle_w, 2u64, idle_w, "IDLE", head) }
+
+    let rows: Vec<u64> = c.shown()
+    if rows.len() == 0u64 { put(mut g, 2u64, 3u64, g.cols - 2u64, empty, cl_style(GREEN, BASE, false)); return }
+    // Sorted by size: the first row sets the bars' scale.
+    let largest: u64 = items[rows[0u64]].bytes
+    for vr in 0..(g.rows - 4u64) {
+        let at: u64 = c.scroll + vr
+        if at >= rows.len() { break }
+        let y: u64 = 3u64 + vr
+        let j: view Junk = items[rows[at]]
+        let sel: bool = at == c.cursor
+        let bg: u32 = if sel { PICKED } else if at % 2u64 == 1u64 { STRIPE } else { BASE }
+        let color: u32 = kind_color(c.tab, j.why)
+        band(mut g, y, cl_style(INK, bg, false))
+        if sel { put(mut g, 0u64, y, 1u64, "▍", cl_style(accent(c.tab), bg, true)) }
+        put(mut g, 2u64, y, 3u64, if j.marked { "[✓]" } else { "[ ]" }, cl_style(if j.marked { AMBER } else { MUTED }, bg, j.marked))
+        let size: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+        push_pad_left(mut size, format_bytes_str(j.bytes, false), 10u64)
+        let size_ink: u32 = if j.bytes >= 1_073_741_824u64 { RED } else if j.bytes >= 104_857_600u64 { AMBER } else { INK }
+        put(mut g, 6u64, y, 10u64, bytes_to_str_lossy(size, 0u64, size.len()), cl_style(size_ink, bg, j.bytes >= 1_073_741_824u64))
+        if wide { paint_size_bar(mut g, 17u64, y, j.bytes, largest, color) }
+        let full: str = if j.path.starts_with("$home/") { "~/${j.path[home.len() + 1..j.path.len()]}" } else { j.path.clone() }
+        let shown: str = keep_tail(human_sanitize_str(full), path_w)
+        let cut: u64 = name_start(shown)
+        let lead: str = shown[0u64..cut].clone()
+        let name: str = shown[cut..shown.len].clone()
+        let lead_w: u64 = lead.str_width()
+        put(mut g, path_x, y, path_w, lead, cl_style(if j.marked { AMBER } else { MUTED }, bg, false))
+        if lead_w < path_w { put(mut g, path_x + lead_w, y, path_w - lead_w, name, cl_style(if j.marked { AMBER } else { INK }, bg, true)) }
+        if aged && j.idle >= 0i64 {
+            let ink: u32 = if j.idle >= 180i64 { RED } else if j.idle >= 60i64 { AMBER } else { GREEN }
+            put(mut g, why_x - idle_w, y, idle_w, idle_text(j.idle), cl_style(ink, bg, j.idle >= 180i64))
+        }
+        if typed {
+            put(mut g, why_x, y, 2u64, "●", cl_style(color, bg, false))
+            put(mut g, why_x + 2u64, y, why_w - 2u64, j.why, cl_style(color, bg, false))
+            let used: u64 = 2u64 + j.why.str_width()
+            if j.has_git && used + 6u64 <= why_w { put(mut g, why_x + used, y, 6u64, " · git", cl_style(RED, bg, true)) }
+        }
+    }
+}
+
+priv fn games_total(games: [Game]) -> u64 {
+    let bytes: u64 = 0u64
+    for i in 0..games.len { bytes = add_sat(bytes, games[i].bytes) }
+    bytes
+}
+
+priv fn paint_games(mut g: terminal.Grid, c: Cleaner) {
+    let wide: bool = g.cols >= 90u64
+    let name_x: u64 = if wide { 27u64 } else { 17u64 }
+    let where_w: u64 = if wide { 26u64 } else { 0u64 }
+    let last_w: u64 = 13u64
+    let name_w: u64 = g.cols - name_x - where_w - last_w - 1u64
+    let where_x: u64 = name_x + name_w + 1u64
+    let last_x: u64 = g.cols - last_w
+    let head = cl_style(MUTED, CHROME, true)
+    band(mut g, 2u64, head)
+    put(mut g, 12u64, 2u64, 4u64, "SIZE", head)
+    put(mut g, name_x, 2u64, name_w, "GAME", head)
+    if wide { put(mut g, where_x, 2u64, where_w, "WHERE", head) }
+    put(mut g, last_x, 2u64, last_w, "LAST PLAYED", head)
+
+    if c.games.len() == 0u64 { put(mut g, 2u64, 3u64, g.cols - 2u64, "No Steam games found in this folder.", cl_style(MUTED, BASE, false)); return }
+    let largest: u64 = c.games[0u64].bytes
+    for vr in 0..(g.rows - 4u64) {
+        let at: u64 = c.scroll + vr
+        if at >= c.games.len() { break }
+        let y: u64 = 3u64 + vr
+        let game: view Game = c.games[at]
+        let sel: bool = at == c.cursor
+        let bg: u32 = if sel { PICKED } else if at % 2u64 == 1u64 { STRIPE } else { BASE }
+        band(mut g, y, cl_style(INK, bg, false))
+        if sel { put(mut g, 0u64, y, 1u64, "▍", cl_style(PINK, bg, true)) }
+        let size: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+        push_pad_left(mut size, format_bytes_str(game.bytes, false), 10u64)
+        let size_ink: u32 = if game.bytes >= 10_737_418_240u64 { RED } else if game.bytes >= 1_073_741_824u64 { AMBER } else { INK }
+        put(mut g, 6u64, y, 10u64, bytes_to_str_lossy(size, 0u64, size.len()), cl_style(size_ink, bg, false))
+        if wide { paint_size_bar(mut g, 17u64, y, game.bytes, largest, PINK) }
+        put(mut g, name_x, y, name_w, human_sanitize_str(game.name), cl_style(INK, bg, true))
+        if wide { put(mut g, where_x, y, where_w, human_sanitize_str(game.place), cl_style(MUTED, bg, false)) }
+        // Red: untouched for half a year. Green: played this month.
+        let ink: u32 = match game.days_ago {
+            .None => MUTED,
+            .Some(d) => if d >= 180i64 { RED } else if d <= 30i64 { GREEN } else { AMBER },
+        }
+        put(mut g, last_x, y, last_w, "● ${played_text(game.days_ago)}", cl_style(ink, bg, false))
+    }
+}
+
+pub fn idle_text(days: i64) -> str {
+    if days < 60i64 { "${days}d" } else if days < 730i64 { "${days / 30i64}mo" } else { "${days / 365i64}y" }
+}
+
+priv fn paint_models(mut g: terminal.Grid, c: Cleaner) {
+    let wide: bool = g.cols >= 90u64
+    let name_x: u64 = if wide { 27u64 } else { 17u64 }
+    let store_w: u64 = if g.cols >= 60u64 { 14u64 } else { 0u64 }
+    let age_w: u64 = if g.cols >= 60u64 { 9u64 } else { 0u64 }
+    let name_w: u64 = g.cols - name_x - store_w - age_w - 1u64
+    let store_x: u64 = name_x + name_w + 1u64
+    let age_x: u64 = g.cols - age_w
+    let head = cl_style(MUTED, CHROME, true)
+    band(mut g, 2u64, head)
+    put(mut g, 12u64, 2u64, 4u64, "SIZE", head)
+    put(mut g, name_x, 2u64, name_w, "MODEL", head)
+    put(mut g, store_x, 2u64, store_w, "FROM", head)
+    put(mut g, age_x, 2u64, age_w, "ADDED", head)
+    if c.models.len() == 0u64 { put(mut g, 2u64, 3u64, g.cols - 2u64, "No AI models found in this folder.", cl_style(MUTED, BASE, false)); return }
+    let largest: u64 = c.models[0u64].bytes
+    for vr in 0..(g.rows - 4u64) {
+        let at: u64 = c.scroll + vr
+        if at >= c.models.len() { break }
+        let y: u64 = 3u64 + vr
+        let m: view Model = c.models[at]
+        let sel: bool = at == c.cursor
+        let bg: u32 = if sel { PICKED } else if at % 2u64 == 1u64 { STRIPE } else { BASE }
+        band(mut g, y, cl_style(INK, bg, false))
+        if sel { put(mut g, 0u64, y, 1u64, "▍", cl_style(TEAL, bg, true)) }
+        let size: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+        push_pad_left(mut size, format_bytes_str(m.bytes, false), 10u64)
+        let size_ink: u32 = if m.bytes >= 10_737_418_240u64 { RED } else if m.bytes >= 1_073_741_824u64 { AMBER } else { INK }
+        put(mut g, 6u64, y, 10u64, bytes_to_str_lossy(size, 0u64, size.len()), cl_style(size_ink, bg, false))
+        if wide { paint_size_bar(mut g, 17u64, y, m.bytes, largest, TEAL) }
+        let more: str = if m.tags.len() > 1u64 { "  +${m.tags.len() - 1u64} sharing" } else { "" }
+        put(mut g, name_x, y, name_w, human_sanitize_str("${m.name}$more"), cl_style(INK, bg, true))
+        put(mut g, store_x, y, store_w, m.store, cl_style(MUTED, bg, false))
+        if m.days >= 0i64 { put(mut g, age_x, y, age_w, "${idle_text(m.days)} ago", cl_style(MUTED, bg, false)) }
+    }
+}
+
+pub fn growth_title(since: i64, change: i64) -> str {
+    if since < 0i64 { return "Grown: nothing to compare with yet. The next scan will." }
+    let size: u64 = if change < 0i64 { (0i64 - change).to_u64() } else { change.to_u64() }
+    "Grown since ${age_text(since)}: ${if change < 0i64 { "-" } else { "+" }}${format_bytes_str(size, false)} overall"
+}
+
+priv fn paint_grown(mut g: terminal.Grid, c: Cleaner, home: str) {
+    let head = cl_style(MUTED, CHROME, true)
+    band(mut g, 2u64, head)
+    let path_x: u64 = 27u64
+    put(mut g, 5u64, 2u64, 6u64, "GREW", head)
+    put(mut g, 17u64, 2u64, 6u64, "NOW", head)
+    put(mut g, path_x, 2u64, g.cols - path_x, growth_title(c.since, c.change), head)
+    if c.grown.len() == 0u64 {
+        if c.since >= 0i64 { put(mut g, 2u64, 3u64, g.cols - 2u64, "✓ No folder grew by 100 MB or more.", cl_style(GREEN, BASE, false)) }
+        return
+    }
+    for vr in 0..(g.rows - 4u64) {
+        let at: u64 = c.scroll + vr
+        if at >= c.grown.len() { break }
+        let y: u64 = 3u64 + vr
+        let row: view Grown = c.grown[at]
+        let sel: bool = at == c.cursor
+        let bg: u32 = if sel { PICKED } else if at % 2u64 == 1u64 { STRIPE } else { BASE }
+        band(mut g, y, cl_style(INK, bg, false))
+        if sel { put(mut g, 0u64, y, 1u64, "▍", cl_style(ORANGE, bg, true)) }
+        let grew: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+        push_pad_left(mut grew, "+${format_bytes_str(row.delta, false)}", 11u64)
+        let now: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+        push_pad_left(mut now, format_bytes_str(row.bytes, false), 10u64)
+        put(mut g, 2u64, y, 11u64, bytes_to_str_lossy(grew, 0u64, grew.len()), cl_style(if row.delta >= 1_073_741_824u64 { RED } else { AMBER }, bg, true))
+        put(mut g, 15u64, y, 10u64, bytes_to_str_lossy(now, 0u64, now.len()), cl_style(MUTED, bg, false))
+        let full: str = if row.path.starts_with("$home/") { "~/${row.path[home.len() + 1..row.path.len]}" } else { row.path.clone() }
+        put(mut g, path_x, y, g.cols - path_x - 1u64, keep_tail(human_sanitize_str(full), g.cols - path_x - 1u64), cl_style(INK, bg, false))
+    }
+}

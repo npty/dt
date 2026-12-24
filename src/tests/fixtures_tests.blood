@@ -1,0 +1,63 @@
+/// Throwaway homes and small helpers shared by the tests.
+namespace dt
+
+priv const HOME: str = "/Users/me"
+
+/// A home folder with one of each kind of thing, plus things that must never be offered.
+priv fn build_home(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let blob: str = "x".repeat(8192u64)
+    for d in ["web/node_modules/pkg", "web/.git", "plain/node_modules", "Library/Caches/com.demo", "Library/Caches/com.apple.demo",
+        "Library/Application Support/App", "Downloads", ".vscode/ext/node_modules", "Movies", ".ssh", ".Trash"] {
+        std.sys.Fs.make_dir_all("$root/$d")?
+    }
+    std.sys.write_text("$root/web/package.json", "{}")?
+    std.sys.write_text("$root/.vscode/ext/package.json", "{}")?
+    for f in ["web/node_modules/pkg/i.js", "web/.git/obj", "plain/node_modules/a.js", "Library/Caches/com.demo/c.bin",
+        "Library/Caches/com.apple.demo/d.bin",
+        "Library/Application Support/App/data.bin", "Downloads/setup.dmg", "Downloads/notes.txt",
+        ".vscode/ext/node_modules/e.js", "Movies/film.mov", ".ssh/id_rsa"] {
+        std.sys.write_text("$root/$f", blob)?
+    }
+}
+
+priv fn scan_now(root: str) -> Tree needs { std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } {
+    let .Ok(pair) = slim_scan(root, 0u64) else { assert false; return Tree.new(root.clone(), "", 0u64, 0u64, 0u64, 0i64) }
+    let (tree, _) = pair
+    tree
+}
+
+/// Everything counts as old, and any size counts.
+priv fn later() -> (i64, Limits) needs { std.sys.Clock } {
+    (std.time.wall_ns() / 1_000_000_000i64 + 400i64 * 86400i64,
+     Limits { junk_min: 1u64, big_min: 8000u64, old_secs: 180i64 * 86400i64, installer_secs: 30i64 * 86400i64 })
+}
+
+priv fn names_of(root: str, items: [Junk]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..items.len { out.push(items[i].path[root.len + 1u64..items[i].path.len].clone()) }
+    out.sort()
+    out
+}
+
+priv fn press(ch: u32) -> terminal.Event { terminal.Event.Key { code: ch, mods: 0u8, kind: terminal.KEY_PRESS } }
+
+/// Every folder's size and item count, by path.
+priv fn folder_totals(tree: Tree) -> Vec<str> {
+    let out: Vec<str> = []
+    for d in 0..tree.dirs.len() {
+        let id: NodeId = tree.dirs[d].node
+        out.push("${tree.path_of(id)} ${tree.bytes_of(id, false)} ${tree.bytes_of(id, true)} ${tree.items_of(id)}")
+    }
+    out.sort()
+    out
+}
+
+priv fn item(path: str, bytes: u64) -> Junk {
+    Junk { node: NodeId { raw: 0u32 }, path: path.clone(), bytes, mtime: 5i64, why: "npm packages", has_git: true }
+}
+
+/// Sets a file's or folder's time to `days` before now.
+priv fn aged(path: str, days: i64) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let when = std.sys.FileTime.At { value: std.time.Timestamp { ns: std.time.wall_ns() - days * 86400i64 * 1_000_000_000i64 } }
+    std.sys.Fs.set_times(path, when, when)?
+}

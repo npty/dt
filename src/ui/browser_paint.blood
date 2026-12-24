@@ -1,0 +1,148 @@
+/// Painting of the Folders view. From Blood's `bdu`.
+namespace dt
+
+priv fn mk_style(fg: terminal.Color, bg: terminal.Color, attr: terminal.Attr) -> terminal.Style { terminal.Style { fg, bg, attr } }
+
+priv fn fill_row(mut g: terminal.Grid, row: u64, style: terminal.Style) {
+    if row < g.rows { terminal.clear_rect(mut g, terminal.rect(0u64, row, g.cols, 1u64), style) }
+}
+
+priv fn sort_tag(key: SortKey, order: SortOrder, apparent: bool) -> str {
+    let k: str = match key { SortKey.Size => "size", SortKey.Apparent => "apparent", SortKey.Name => "name", SortKey.Count => "count" }
+    let arrow: str = match order { SortOrder.Desc => "↓", SortOrder.Asc => "↑" }
+    " ${if apparent { "apparent" } else { "disk" }} · $k$arrow "
+}
+
+priv fn badge_for(n: Node) -> str {
+    if n.flags.has(FLAG_READ_ERR) { "!" } else if !(n.flags.exclude() is ExcludeKind.None) { "e" }
+    else if n.flags.has(FLAG_HARDLINK) { "H" } else if n.flags.kind() is EntryKind.Symlink { "@" }
+    else if n.flags.has(FLAG_DATALESS) { "o" } else if n.flags.has(FLAG_COMPRESSED) { "z" } else { " " }
+}
+
+priv fn heat_bar_color(milli: u64) -> terminal.Color {
+    if milli >= 500u64 { terminal.hex_color(0xF87171u32) } else if milli >= 200u64 { terminal.hex_color(0xFBBF24u32) }
+    else if milli >= 50u64 { terminal.hex_color(0x34D399u32) } else { terminal.hex_color(0x60A5FAu32) }
+}
+
+priv fn paint_heat_bar(mut g: terminal.Grid, col: u64, row: u64, milli: u64, width: u64, is_sel: bool) {
+    let clamped: u64 = if milli > 1000u64 { 1000u64 } else { milli }
+    let eighths: u64 = (clamped * width * 8u64 + 500u64) / 1000u64
+    let full: u64 = eighths / 8u64
+    let rem: u8 = (eighths % 8u64).to_u8()
+    let sty: terminal.Style = mk_style(heat_bar_color(clamped), terminal.hex_color(if is_sel { 0x2A3648u32 } else { 0x1B202Cu32 }), terminal.ATTR_NONE)
+    for i in 0..width {
+        terminal.put_eighth_h(mut g, col + i, row, if i < full { 8u8 } else if i == full { rem } else { 0u8 }, sty)
+    }
+}
+
+priv fn scratch_str(b: std.bytes.Bytes) -> str { bytes_to_str_lossy(b, 0u64, b.len()) }
+
+/// Escapes control bytes, so no file name can imitate another.
+pub fn push_name_visible(tree: Tree, id: NodeId, mut out: std.bytes.Bytes) {
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    tree.push_name_into(id, mut raw)
+    push_human_sanitized(raw.view_of(), std.u64.MAX, mut out)
+}
+
+pub fn paint_browser(mut g: terminal.Grid, tree: Tree, st: BrowserState, stats: ScanStats, mut scratch: std.bytes.Bytes) {
+    if g.rows < 4u64 || g.cols < 20u64 { return }
+    let chrome_bg: terminal.Color = terminal.hex_color(0x161922u32)
+    let sel_bg: terminal.Color = terminal.hex_color(0x1F2937u32)
+    let fg_main: terminal.Color = terminal.hex_color(0xE5E7EBu32)
+    let fg_muted: terminal.Color = terminal.hex_color(0x9CA3AFu32)
+    let fg_blue: terminal.Color = terminal.hex_color(0x60A5FAu32)
+    let fg_pill: terminal.Color = terminal.hex_color(0x93C5FDu32)
+    let fg_teal: terminal.Color = terminal.hex_color(0x2DD4BFu32)
+    let fg_amber: terminal.Color = terminal.hex_color(0xFBBF24u32)
+    let fg_err: terminal.Color = terminal.hex_color(0xF87171u32)
+
+    let hdr_s: terminal.Style = mk_style(fg_main, chrome_bg, terminal.ATTR_BOLD)
+    let sub_s: terminal.Style = mk_style(fg_muted, terminal.Color.Default, terminal.ATTR_NONE)
+
+    fill_row(mut g, 0u64, hdr_s)
+    let suffix_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    if !stats.done { suffix_b.push_str("  ● scanning") }
+    if st.only.len() > 0u64 {
+        suffix_b.push_str("  ONLY "); suffix_b.push_str(st.only_name); suffix_b.push_str(" ")
+        push_bytes_human(mut suffix_b, st.only[st.cur_dir.raw.to_u64()], false); suffix_b.push_str(" · esc: all")
+    }
+    let suffix: str = scratch_str(suffix_b)
+    let sw: u64 = suffix.str_width()
+    // The path shrinks so the sort and mode badges stay whole.
+    let tag: str = sort_tag(st.sort_key, st.sort_order, st.apparent)
+    let tag_w: u64 = tag.str_width()
+    let tag_x: u64 = if g.cols > tag_w + 2u64 { g.cols - tag_w - 1u64 } else { g.cols }
+    let badge_x: u64 = if sw > 0u64 && tag_x > sw + 2u64 { tag_x - sw } else { g.cols }
+    let path_w: u64 = if badge_x < g.cols { badge_x } else { tag_x }
+    scratch.clear(); scratch.push_str(" dt  ")
+    let pathbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    tree.push_path_into(st.cur_dir, mut pathbuf)
+    push_human_sanitized(pathbuf.view_of(), std.u64.MAX, mut scratch)
+    let _ = terminal.put_str_clipped(mut g, 0u64, 0u64, path_w, scratch_str(scratch), hdr_s)
+    if sw > 0u64 && badge_x < g.cols {
+        let _ = terminal.put_str_clipped(mut g, badge_x, 0u64, sw, suffix, mk_style(if st.only.len() > 0u64 { fg_amber } else { fg_pill }, chrome_bg, terminal.ATTR_NONE))
+    }
+    if tag_x < g.cols { let _ = terminal.put_str_clipped(mut g, tag_x, 0u64, tag_w, tag, mk_style(fg_pill, chrome_bg, terminal.ATTR_NONE)) }
+    fill_row(mut g, 1u64, sub_s)
+    let cur_total: u64 = if st.only.len() > 0u64 { st.only[st.cur_dir.raw.to_u64()] } else { tree.bytes_of(st.cur_dir, st.apparent) }
+    scratch.clear(); scratch.push_str(" Total "); push_bytes_human(mut scratch, cur_total, false)
+    scratch.push_str("  ·  Items "); scratch.push_u64(tree.items_of(st.cur_dir))
+    scratch.push_str("  ·  Files "); scratch.push_u64(stats.files)
+    if stats.symlinks > 0u64 { scratch.push_str("  ·  Symlinks "); scratch.push_u64(stats.symlinks) }
+    scratch.push_str("  ·  Dirs "); scratch.push_u64(stats.dirs)
+    if stats.errors > 0u64 { scratch.push_str("  ·  Err "); scratch.push_u64(stats.errors) }
+    scratch.push_str("  ("); scratch.push_u64(stats.elapsed_ms); scratch.push_str("ms)")
+    if st.filter.len > 0u64 { scratch.push_str("  ·  /"); scratch.push_str(st.filter); scratch.push_byte('/') }
+    let _ = terminal.put_str_clipped(mut g, 0u64, 1u64, g.cols, scratch_str(scratch), sub_s)
+
+    let list_rows: u64 = g.rows - 3u64
+    let total_r: u64 = st.total_rows()
+    for vr in 0..list_rows {
+        let row_idx: u64 = st.scroll + vr
+        let gy: u64 = 2u64 + vr
+        if row_idx >= total_r { break }
+        let is_sel: bool = row_idx == st.cursor
+        let row_bg: terminal.Color = if is_sel { sel_bg } else { terminal.Color.Default }
+        if is_sel {
+            fill_row(mut g, gy, mk_style(fg_main, sel_bg, terminal.ATTR_NONE))
+            terminal.put_char(mut g, 0u64, gy, std.text.Char(0x258Du32), mk_style(fg_blue, sel_bg, terminal.ATTR_BOLD))
+        }
+        if st.has_parent_row && row_idx == 0u64 {
+            let _ = terminal.put_str_clipped(mut g, 2u64, gy, g.cols - 2u64, "           /..", mk_style(fg_blue, row_bg, terminal.ATTR_BOLD))
+            continue
+        }
+        let id: NodeId = st.rows[if st.has_parent_row { row_idx - 1u64 } else { row_idx }]
+        let node: Node = tree.nodes[id.raw.to_u64()]
+        let kind: EntryKind = node.flags.kind()
+        let is_d: bool = kind is EntryKind.Dir
+        let sz: u64 = if st.only.len() > 0u64 { st.only[id.raw.to_u64()] } else if st.apparent { node.asize } else { node.dsize }
+        let name_fg: terminal.Color = if node.flags.has(FLAG_READ_ERR) { fg_err }
+            else if !(node.flags.exclude() is ExcludeKind.None) { fg_muted }
+            else if is_d { fg_blue } else if kind is EntryKind.Symlink { fg_teal } else { fg_main }
+        let name_attr: terminal.Attr = if is_d || node.flags.has(FLAG_READ_ERR) { terminal.ATTR_BOLD } else { terminal.ATTR_NONE }
+        let sz_sty: terminal.Style = mk_style(if is_sel { fg_main } else { fg_muted }, row_bg, terminal.ATTR_NONE)
+
+        let _ = terminal.put_str_clipped(mut g, 1u64, gy, 1u64, badge_for(node), mk_style(if node.flags.has(FLAG_READ_ERR) { fg_err } else { fg_amber }, row_bg, terminal.ATTR_NONE))
+        scratch.clear(); push_pad_left(mut scratch, format_bytes_str(sz, false), 10u64)
+        let x: u64 = terminal.put_str_clipped(mut g, 2u64, gy, 10u64, scratch_str(scratch), sz_sty) + 2u64
+
+        let milli: u64 = scale_ratio(sz, cur_total, 1000u64, false)
+        match st.bar_mode {
+            BarMode.BarAndPct => if x + 19u64 < g.cols {
+                paint_heat_bar(mut g, x, gy, milli, 10u64, is_sel); x += 11u64
+                scratch.clear(); push_pct(mut scratch, sz, cur_total)
+                x = terminal.put_str_clipped(mut g, x, gy, 6u64, scratch_str(scratch), sz_sty) + 2u64
+            },
+            BarMode.Bar => if x + 12u64 < g.cols { paint_heat_bar(mut g, x, gy, milli, 10u64, is_sel); x += 12u64 },
+            BarMode.Pct => {
+                scratch.clear(); push_pct(mut scratch, sz, cur_total)
+                x = terminal.put_str_clipped(mut g, x, gy, 6u64, scratch_str(scratch), sz_sty) + 2u64
+            },
+            BarMode.Off => (),
+        }
+        if x < g.cols {
+            scratch.clear(); if is_d { scratch.push_byte('/') }; push_name_visible(tree, id, mut scratch)
+            let _ = terminal.put_str_clipped(mut g, x, gy, g.cols - x, scratch_str(scratch), mk_style(name_fg, row_bg, name_attr))
+        }
+    }
+}

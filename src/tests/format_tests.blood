@@ -1,0 +1,21 @@
+/// Sizes, ages and names as the screen shows them.
+namespace dt
+
+test "sizes use binary units and round to one decimal" {
+    for (bytes, text) in [(0u64, "0 B"), (1023u64, "1023 B"), (1024u64, "1.0 KiB"), (1536u64, "1.5 KiB"),
+        (1_048_575u64, "1.0 MiB"), (1_073_741_824u64, "1.0 GiB")] {
+        assert format_bytes_str(bytes, false) == text
+    }
+    assert format_bytes_str(1000u64, true) == "1.0 KB"
+}
+
+test "counts are grouped and ages use the largest fitting unit" {
+    assert grouped(7u64) == "7" && grouped(1234567u64) == "1,234,567"
+    assert idle_text(0i64) == "0d" && idle_text(59i64) == "59d" && idle_text(60i64) == "2mo"
+    assert idle_text(729i64) == "24mo" && idle_text(730i64) == "2y"
+}
+
+test "a file name cannot smuggle terminal control codes onto the screen" {
+    let shown = human_sanitize_str("a\nb\u{1b}[31mc")
+    assert !shown.contains("\n") && !shown.contains("\u{1b}")
+}

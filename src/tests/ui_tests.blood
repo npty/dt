@@ -1,0 +1,288 @@
+/// Keys, dialogs and painting, without a terminal.
+namespace dt
+
+test "nothing moves without marking and confirming, and a git project asks twice" {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("dt-keys")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        build_home(root)?
+        let tree = scan_now(root)
+        let (now, lim) = later()
+        let c = Cleaner.new(find_junk(tree, root, now, lim), [])
+        c.set_terminal(100u64, 30u64)
+        let br = BrowserState.new()
+        br.set_rows(30u64)
+        br.refresh(tree)
+
+        assert c.on_event(mut br, tree, press('d')) == Action.None && c.dialog == Dialog.None
+        assert c.status == "nothing marked: press space on a row first"
+
+        let _ = c.on_event(mut br, tree, press(' '))
+        let _ = c.on_event(mut br, tree, press('d'))
+        assert c.dialog == Dialog.ConfirmMove && c.picks.len() == 1u64
+        assert c.on_event(mut br, tree, press('n')) == Action.None && c.dialog == Dialog.None && c.picks.len() == 0u64
+
+        // Folders view: the `web` project holds `.git`, so one `y` is not enough.
+        let _ = c.on_event(mut br, tree, press('4'))
+        br.pending_anchor_name = "web"
+        br.refresh(tree)
+        let _ = c.on_event(mut br, tree, press('d'))
+        assert c.dialog == Dialog.ConfirmMove && c.picks[0].has_git
+        assert c.on_event(mut br, tree, press('y')) == Action.None && c.dialog == Dialog.ConfirmGit
+        assert c.on_event(mut br, tree, press('y')) == Action.None && c.dialog == Dialog.None
+        let _ = c.on_event(mut br, tree, press('d'))
+        let _ = c.on_event(mut br, tree, press('y'))
+        assert c.on_event(mut br, tree, press('Y')) == Action.Move
+
+        // A window too small to show the question never asks it.
+        c.picks = []
+        c.set_terminal(40u64, 10u64)
+        let _ = c.on_event(mut br, tree, press('d'))
+        assert c.dialog == Dialog.None
+    }
+}
+
+test "painting every view and dialog at small and large sizes stays inside the grid" {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("dt-paint")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        build_home(root)?
+        let tree = scan_now(root)
+        let (now, lim) = later()
+        let c = Cleaner.new(find_junk(tree, root, now, lim), [])
+        let br = BrowserState.new()
+        let scratch = std.bytes.Bytes.with_capacity(512u64)
+        let stats = ScanStats { files: 1u64, symlinks: 0u64, dirs: 1u64, errors: 0u64, excluded: 0u64, elapsed_ms: 1u64, done: true }
+        for size in [(30u64, 4u64), (40u64, 5u64), (60u64, 16u64), (200u64, 60u64)] {
+            let (cols, rows) = size
+            let g = terminal.new_grid(cols, rows)
+            c.set_terminal(cols, rows)
+            br.set_rows(rows)
+            br.refresh(tree)
+            let pressed: Vec<u32> = ['1', 'f', 'j', terminal.KEY_ENTER, '2', '3', '4', '5', '6', '7', '?']
+            for key in pressed {
+                let _ = c.on_event(mut br, tree, press(key))
+                paint_cleaner(mut g, c, tree, br, stats, root, mut scratch)
+            }
+            let _ = c.on_event(mut br, tree, press('n'))
+        }
+        assert keep_tail("abcdefgh", 5u64) == "…efgh"
+        assert keep_tail("สวัสดีชาวโลก", 6u64).str_width() <= 6u64
+    }
+}
+
+test "the progress line is grouped, redraws in place and restores wrapping" {
+    assert grouped(0u64) == "0" && grouped(999u64) == "999" && grouped(1000u64) == "1,000"
+    assert grouped(2034233u64) == "2,034,233"
+    let frame = progress_line("Scanning", 12u64, 1500u64, 20u64, 1_073_741_824u64, 4250u64)
+    let text: str = bytes_to_str_lossy(frame, 0u64, frame.len())
+    assert text.starts_with("\r\u{1b}[2K\u{1b}[?7l") && text.ends_with("\u{1b}[?7h") && !text.contains("\n")
+    assert text.contains("⠹") && text.contains("1,500") && text.contains("20 folders") && text.contains("1.0 GiB") && text.contains("4.2s")
+    let done = finished_line("Scanning", 1u64, 1u64, 0u64, 0u64)
+    assert bytes_to_str_lossy(done, 0u64, done.len()).ends_with("\n")
+}
+
+test "saved lists can be browsed but nothing can be marked or moved from them" {
+    let c = Cleaner.new(Found { junk: [item("/h/one", 7u64), item("/h/two", 3u64)], big: [] }, [])
+    c.set_terminal(100u64, 30u64)
+    c.cached = .Some(Cached { root: "/h", total: 10u64, age: 60i64 })
+    for key in [press(' '), press('d'), press('u'), press('r'), press('y'), press('Y'), press(terminal.KEY_ENTER)] {
+        assert c.on_preview_event(key) == Action.None && c.dialog == Dialog.None && c.picks.len() == 0u64
+        assert !c.junk[0u64].marked && !c.junk[1u64].marked && c.status.starts_with("view only")
+    }
+    assert c.on_preview_event(press('j')) == Action.None && c.cursor == 1u64
+    let fresh = Cleaner.new(Found { junk: [item("/h/new", 9u64), item("/h/one", 7u64), item("/h/two", 3u64)], big: [] }, [])
+    fresh.resume(c)
+    assert fresh.tab == Tab.Cleanable && fresh.cursor == 2u64 && fresh.cached.is_none()
+    let _ = c.on_preview_event(press('5'))
+    assert c.tab == Tab.Games
+    assert c.on_preview_event(press('q')) == Action.Quit
+
+    for size in [(40u64, 5u64), (60u64, 16u64), (80u64, 24u64), (140u64, 40u64)] {
+        let (cols, rows) = size
+        for tab in [Tab.Cleanable, Tab.Folders, Tab.Games] {
+            c.tab = tab
+            c.set_terminal(cols, rows)
+            let g = terminal.new_grid(cols, rows)
+            paint_preview(mut g, c, "/h", 3u64, 1_234_567u64)
+        }
+    }
+}
+
+test "one type can be picked, and moving never takes rows the filter hides" {
+    let cargo = Junk { node: NodeId { raw: 0u32 }, path: "/h/rs/target", bytes: 20u64, mtime: 5i64, why: "Rust build", has_git: false }
+    let c = Cleaner.new(Found { junk: [cargo, item("/h/a/node_modules", 7u64), item("/h/b/node_modules", 3u64)], big: [] }, [])
+    c.set_terminal(100u64, 30u64)
+    let br = BrowserState.new()
+    let tree: Tree = Tree.new("/h", "h", 0u64, 0u64, 0u64, 0i64)
+    let kinds = c.kinds()
+    assert kinds.len() == 2u64 && kinds[0u64].name == "Rust build" && kinds[1u64].name == "npm packages"
+    assert kinds[1u64].count == 2u64 && kinds[1u64].bytes == 10u64
+
+    // Mark the Rust row, then narrow to npm: the mark stays but `d` cannot reach it.
+    let _ = c.on_event(mut br, tree, press(' '))
+    let _ = c.on_event(mut br, tree, press('f'))
+    assert c.dialog == Dialog.PickKind && c.pick_at == 0u64
+    for key in [press('j'), press('j'), press('j'), press(terminal.KEY_ENTER)] { let _ = c.on_event(mut br, tree, key) }
+    assert c.dialog == Dialog.None && c.kind == "npm packages" && c.shown().len() == 2u64 && c.cursor == 0u64
+    let _ = c.on_event(mut br, tree, press('d'))
+    assert c.dialog == Dialog.None && c.picks.len() == 0u64 && c.junk[0u64].marked
+    let _ = c.on_event(mut br, tree, press(' '))
+    let _ = c.on_event(mut br, tree, press('d'))
+    assert c.dialog == Dialog.ConfirmMove && c.picks.len() == 1u64 && c.picks[0u64].path == "/h/a/node_modules"
+    let _ = c.on_event(mut br, tree, press('n'))
+
+    // Esc drops the filter first, and quits only after that.
+    assert c.on_event(mut br, tree, press(terminal.KEY_ESCAPE)) == Action.None && c.kind == "" && c.shown().len() == 3u64
+    assert c.on_event(mut br, tree, press(terminal.KEY_ESCAPE)) == Action.Quit
+
+    // Picking works on saved lists too, and survives the refresh.
+    c.cached = .Some(Cached { root: "/h", total: 30u64, age: 60i64 })
+    for key in [press('f'), press('j'), press('j'), press(terminal.KEY_ENTER)] { assert c.on_preview_event(key) == Action.None }
+    assert c.kind == "npm packages"
+    let fresh = Cleaner.new(Found { junk: [item("/h/b/node_modules", 3u64)], big: [] }, [])
+    fresh.resume(c)
+    assert fresh.kind == "npm packages" && fresh.shown().len() == 1u64
+    let gone = Cleaner.new(Found { junk: [], big: [] }, [])
+    gone.resume(c)
+    assert gone.kind == ""
+
+    for size in [(40u64, 5u64), (60u64, 16u64), (80u64, 24u64), (140u64, 40u64)] {
+        let (cols, rows) = size
+        c.set_terminal(cols, rows)
+        c.dialog = Dialog.PickKind
+        let g = terminal.new_grid(cols, rows)
+        paint_preview(mut g, c, "/h", 1u64, 5u64)
+    }
+}
+
+test "the Folders view can show one file type, grouped small files included, and never moves a whole folder that way" {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("dt-types")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        std.sys.Fs.make_dir_all("$root/trip/day1")?
+        std.sys.Fs.make_dir_all("$root/code")?
+        std.sys.write_text("$root/trip/day1/film.mp4", "v".repeat(60000u64))?
+        std.sys.write_text("$root/trip/day1/tiny.mov", "v")?
+        std.sys.write_text("$root/trip/day1/a.jpg", "p")?
+        std.sys.write_text("$root/trip/day1/b.png", "p")?
+        std.sys.write_text("$root/trip/notes.txt", "d")?
+        std.sys.write_text("$root/code/main.rs", "c")?
+
+        let full = scan_now(root)
+        let .Ok(pair) = slim_scan(root, 20000u64) else { assert false; return }
+        let (slim, _) = pair
+        // Grouping must not change what each type adds up to, nor how many files it counts.
+        for t in 0..TYPE_COUNT {
+            assert type_weights(slim, t)[0u64] == type_weights(full, t)[0u64]
+        }
+        let a = type_totals(slim, ROOT_ID); let b = type_totals(full, ROOT_ID)
+        assert a.len() == b.len() && a.len() == 4u64
+        for i in 0..a.len() { assert a[i].name == b[i].name && a[i].count == b[i].count && a[i].bytes == b[i].bytes }
+
+        let c = Cleaner.new(Found { junk: [], big: [] }, [])
+        c.set_terminal(100u64, 30u64)
+        let br = BrowserState.new()
+        br.set_rows(30u64)
+        br.refresh(slim)
+        let _ = c.on_event(mut br, slim, press('4'))
+        assert br.rows.len() == 2u64
+
+        let _ = c.on_event(mut br, slim, press('f'))
+        assert c.dialog == Dialog.PickFileType && c.types.len() == 4u64 && c.types[0u64].name == "videos" && c.types[0u64].count == 2u64
+        let _ = c.on_event(mut br, slim, press('j'))
+        let _ = c.on_event(mut br, slim, press(terminal.KEY_ENTER))
+        assert c.dialog == Dialog.None && br.only_name == "videos" && br.rows.len() == 1u64 && slim.name_of(br.rows[0u64]) == "trip"
+
+        // A filtered folder cannot be moved: its other files are out of sight.
+        br.pending_anchor_name = "trip"
+        br.refresh(slim)
+        let _ = c.on_event(mut br, slim, press('d'))
+        assert c.dialog == Dialog.None && c.picks.len() == 0u64 && c.status.starts_with("this folder holds more than videos")
+
+        let _ = c.on_event(mut br, slim, press(terminal.KEY_ENTER))
+        br.pending_anchor_name = "day1"
+        br.refresh(slim)
+        let _ = c.on_event(mut br, slim, press(terminal.KEY_ENTER))
+        // The big video by name, the small one in its group; no pictures.
+        assert br.rows.len() == 2u64 && slim.name_of(br.rows[0u64]) == "film.mp4" && slim.name_of(br.rows[1u64]) == "‹1 smaller videos›"
+        br.pending_anchor_name = "film.mp4"
+        br.refresh(slim)
+        let _ = c.on_event(mut br, slim, press('d'))
+        assert c.dialog == Dialog.ConfirmMove && c.picks.len() == 1u64 && c.picks[0u64].path == "$root/trip/day1/film.mp4"
+        let _ = c.on_event(mut br, slim, press('n'))
+
+        // Esc shows everything again, and quits only after that.
+        assert c.on_event(mut br, slim, press(terminal.KEY_ESCAPE)) == Action.None && br.only.len() == 0u64
+        assert br.rows.len() > 2u64
+        assert c.on_event(mut br, slim, press(terminal.KEY_ESCAPE)) == Action.Quit
+
+        br.show_type(slim, "pictures")
+        let scratch = std.bytes.Bytes.with_capacity(512u64)
+        let stats = ScanStats { files: 6u64, symlinks: 0u64, dirs: 4u64, errors: 0u64, excluded: 0u64, elapsed_ms: 1u64, done: true }
+        for size in [(40u64, 5u64), (60u64, 16u64), (140u64, 40u64)] {
+            let (cols, rows) = size
+            c.set_terminal(cols, rows); br.set_rows(rows); br.refresh(slim)
+            let g = terminal.new_grid(cols, rows)
+            paint_cleaner(mut g, c, slim, br, stats, root, mut scratch)
+            c.types = type_totals(slim, ROOT_ID); c.dialog = Dialog.PickFileType
+            paint_cleaner(mut g, c, slim, br, stats, root, mut scratch)
+            c.dialog = Dialog.None
+        }
+    }
+}
+
+test "long type and model lists fit the smallest window that opens them" {
+    let junk: Vec<Junk> = []
+    for i in 0..20 { junk.push(Junk { node: NodeId { raw: 0u32 }, path: "/h/$i", bytes: 9u64, mtime: 1i64, why: "type $i", has_git: false }) }
+    let c = Cleaner.new(Found { junk, big: [] }, [])
+    let tags: Vec<str> = []
+    for i in 0..30 { tags.push("m:$i") }
+    c.models = [Model { name: "m:0", bytes: 5u64, days: 1i64, store: "Ollama", place: "/h", tags }]
+    let br = BrowserState.new()
+    let tree: Tree = Tree.new("/h", "h", 0u64, 0u64, 0u64, 0i64)
+    c.set_terminal(DIALOG_MIN_COLS, DIALOG_MIN_ROWS)
+    let g = terminal.new_grid(DIALOG_MIN_COLS, DIALOG_MIN_ROWS)
+    let scratch = std.bytes.Bytes.with_capacity(512u64)
+    let stats = ScanStats { files: 1u64, symlinks: 0u64, dirs: 1u64, errors: 0u64, excluded: 0u64, elapsed_ms: 1u64, done: true }
+    let _ = c.on_event(mut br, tree, press('f'))
+    for i in 0..25 { let _ = c.on_event(mut br, tree, press('j')); paint_cleaner(mut g, c, tree, br, stats, "/h", mut scratch) }
+    assert c.pick_at == 20u64
+    let _ = c.on_event(mut br, tree, press(terminal.KEY_ESCAPE))
+    let _ = c.on_event(mut br, tree, press('6'))
+    let _ = c.on_event(mut br, tree, press(terminal.KEY_ENTER))
+    assert c.dialog == Dialog.ModelInfo
+    paint_cleaner(mut g, c, tree, br, stats, "/h", mut scratch)
+}
+
+test "Tab walks all seven views, q and Ctrl-C quit" {
+    let c = Cleaner.new(Found { junk: [], big: [] }, [])
+    let br = BrowserState.new()
+    let tree: Tree = Tree.new("/h", "h", 0u64, 0u64, 0u64, 0i64)
+    let seen: Vec<Tab> = []
+    for _ in 0..7u64 {
+        let _ = c.on_event(mut br, tree, press(terminal.KEY_TAB))
+        seen.push(c.tab)
+    }
+    assert seen[0u64] == Tab.Big && seen[5u64] == Tab.Grown && seen[6u64] == Tab.Cleanable
+    assert c.on_event(mut br, tree, press('q')) == Action.Quit
+    let interrupt = terminal.Event.Key { code: 'c', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }
+    assert c.on_event(mut br, tree, interrupt) == Action.Quit
+    c.dialog = Dialog.ConfirmMove
+    assert c.on_event(mut br, tree, interrupt) == Action.Quit
+}
+
+test "the report lists every section and moves nothing" {
+    let c = Cleaner.new(Found { junk: [item("/h/web/node_modules", 2048u64)], big: [] }, [item("/h/apps/X.app", 1024u64)])
+    let tree: Tree = Tree.new("/h", "h", 0u64, 0u64, 0u64, 0i64)
+    let stats = ScanStats { files: 3u64, dirs: 2u64, errors: 1u64, symlinks: 0u64, excluded: 0u64, elapsed_ms: 5u64, done: true }
+    let out = render_report(tree, stats, c, false)
+    let text = bytes_to_str_lossy(out, 0u64, out.len())
+    for part in ["3 files, 2 folders, 1 unreadable", "Cleanable: 1 item(s), 2.0 KiB", "Big and old: 0 item(s)",
+        "Unused apps: 1 item(s)", "Steam games: 0", "AI models: 0", "Nothing was moved."] {
+        assert text.contains(part)
+    }
+}

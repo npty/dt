@@ -1,0 +1,31 @@
+/// Moving the confirmed picks to the Trash, and undo.
+namespace dt
+
+fn move_picks(mut c: Cleaner, mut tree: Tree, places: Places, mut undo: Vec<Vec<Moved>>) needs { Rename } {
+    let batch: Vec<Moved> = []
+    let bytes: u64 = 0u64
+    let failed: str = ""
+    for i in 0..c.picks.len() {
+        match discard(places, c.picks[i].path) {
+            .Ok(m) => {
+                c.set_gone(m.from, true)
+                if c.picks[i].node is .Some(id) { tree.tombstone_delete(id) }
+                bytes = add_sat(bytes, c.picks[i].bytes)
+                batch.push(move m)
+            },
+            .Err(why) => { failed = " · ${c.picks.len() - batch.len()} not moved: $why" },
+        }
+    }
+    c.status = "moved ${batch.len()} to Trash (${format_bytes_str(bytes, false)}), u undoes$failed"
+    if batch.len() > 0u64 { undo.push(move batch) }
+    c.picks = []
+}
+
+fn undo_last(mut c: Cleaner, mut undo: Vec<Vec<Moved>>) needs { Rename } {
+    let batch: Vec<Moved> = try { undo.pop()? } catch { NotFound {} => { c.status = "nothing to undo"; return } }
+    let back: u64 = 0u64
+    for i in 0..batch.len() {
+        if restore(batch[i]) { c.set_gone(batch[i].from, false); back += 1u64 }
+    }
+    c.status = "restored $back of ${batch.len()} · press r to refresh the Folders view"
+}

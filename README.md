@@ -1,47 +1,153 @@
 # dt
 
-Terminal disk cleaner for macOS, built on Blood's `bdu` scanner (MIT, see LICENSE).
+**See what fills your Mac, and move what you don't need to the Trash.**
 
-    dt                        scan your home folder and open the screen
-    dt FOLDER                 scan one folder
-    dt --report [--all]       print the lists and move nothing
-    dt --every-file           list small files one by one in Folders (uses much more memory)
+A fast terminal disk cleaner for macOS, written in [Blood](https://blood-lang.org/).
+It never deletes: everything goes to the Trash, after you confirm.
 
-Keys: `1`-`7` views, `space` mark, `d` move to Trash, `u` undo, `r` rescan, `?` help, `q` quit.
+![platform](https://img.shields.io/badge/platform-macOS-black)
+![language](https://img.shields.io/badge/Blood-v0.0.19-b91c1c)
+![license](https://img.shields.io/badge/license-MIT-blue)
 
-In Cleanable, `f` picks one type (npm packages, app cache, …) to show; `Esc` shows all again. While filtered, `d` moves only marked rows you can see.
+![dt demo](docs/media/demo.gif)
 
-In Folders, `f` shows one file type (videos, pictures, audio files, documents, archives, other), by file ending. Sizes then count only that type, and `d` moves single files, never a whole folder.
+[Watch as MP4](docs/media/demo.mp4). All screenshots show a made-up home folder.
 
-- IDLE (Cleanable): time since any file in that build folder's project changed. The build folders
-  themselves and folder dates do not count.
-- Models view lists AI models (Ollama, MTPLX, Hugging Face, LM Studio). `Enter` says how to remove
-  one; dt never does.
-- Grown view lists folders that grew by 100 MB or more since an earlier scan (about a day old, once
-  there is one). `Enter` opens the folder.
-- Files under 10 MB show in Folders as one "smaller …" row per folder and file type.
-- Games view lists Steam games (Mac and CrossOver) with last-played date. It never removes them:
-  uninstall in Steam.
-- The screen opens with the lists of your last scan (view only) and switches to fresh ones when the
-  new scan finishes. The lists and folder sizes are saved in ~/Library/Caches/tidy/.
-- Nothing is deleted. Items are moved to `~/.Trash`; space frees when you empty it.
-- `u` works while dt is open. After quitting, drag items back out of the Trash.
-- "unopened" apps: macOS has no record of an open. Menu bar apps, login items and
-  Safari extensions can look like this while in use.
+## Features
 
-## Develop
+| | |
+|---|---|
+| **Cleanable**: build folders, caches and old installers, with how long each project has sat idle | **Filter by type** with `f` |
+| ![Cleanable view](docs/media/cleanable.png) | ![Type filter](docs/media/types.png) |
+| **Big & old**: large files nobody touches | **Apps** you have not opened |
+| ![Big and old view](docs/media/big.png) | ![Apps view](docs/media/apps.png) |
+| **Folders**: browse the whole tree by size | **File types**: count only videos, pictures, audio, documents or archives |
+| ![Folders view](docs/media/folders.png) | ![File types](docs/media/file-types.png) |
+| **Games**: Steam games (Mac and CrossOver) and when you last played | **Grown**: folders that gained 100 MB or more since an earlier scan |
+| ![Games view](docs/media/games.png) | ![Grown view](docs/media/grown.png) |
+| **Models**: local AI models from Ollama, MTPLX, Hugging Face and LM Studio | **How to remove** a model without breaking the others |
+| ![Models view](docs/media/models.png) | ![Removing a model](docs/media/remove-model.png) |
 
-    make test       unit tests
-    make check      unit tests, release build, end-to-end run on a throwaway home folder
-    make install    put dt in ~/.local/bin
-    make clean      drop build output and cache
+Also:
 
-The first run fetches Blood v0.0.19 into `.toolchain/` if it is not there.
+- Opens at once with the lists of your last scan while a new scan runs behind them.
+- Plain-text report for scripts: `dt --report`.
+- Undo with `u`.
 
-- `src/clean_*.blood`: the cleaner (`clean_scan.blood` repeats bdu's scan loop with a filtering sink).
-- `src/tidy_main.blood`: startup. `src/tidy_tests.blood`: tests.
-- The rest of `src/` is Blood's `apps/bdu` (MIT). Changed from upstream: `main.blood`, `package.blood`,
-  `tui.blood`, `view.blood`.
-- `local/` (screenshots, scan report) and `research/` (early prototypes) are not in git.
+## Prerequisites
 
-The program still calls itself "tidy" in messages and keeps its saved lists in ~/Library/Caches/tidy/.
+| Need | Why | How |
+|---|---|---|
+| macOS on Apple silicon | `dt` uses macOS file system and Spotlight calls. Intel is untested. | |
+| Xcode Command Line Tools | `git`, `make`, `clang`, `python3` | `xcode-select --install` |
+| About 500 MB free | Blood toolchain and build cache, inside this folder | |
+| A terminal with 24-bit colour | Terminal (macOS 26 or later), iTerm2, Ghostty, ... | |
+
+The Blood toolchain (v0.0.19) is downloaded into `.toolchain/` on first build. Nothing else is
+installed on your system.
+
+## Install
+
+```sh
+git clone <repository-url> dt
+cd dt
+make install          # builds and copies dt to ~/.local/bin
+```
+
+If `dt` is not found, add `~/.local/bin` to your `PATH`:
+
+```sh
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc
+```
+
+To scan everything, give your terminal **Full Disk Access** (System Settings › Privacy &
+Security). Without it, protected folders are reported as unreadable.
+
+`make uninstall` removes `dt` and its saved lists.
+
+## Usage
+
+```text
+dt [OPTIONS] [FOLDER]
+
+  FOLDER         folder to scan (default: your home folder)
+  --report       print the lists and move nothing
+  --all          with --report, list every item
+  --every-file   show small files one by one in Folders (uses much more memory)
+  -h, --help
+  -V, --version
+```
+
+| Key | Action |
+|---|---|
+| `1`–`7`, `Tab` | switch view |
+| `j` `k`, arrows, `PgUp` `PgDn` | move |
+| `space` | mark a row |
+| `d` | move to the Trash (asks first) |
+| `u` | undo the last move |
+| `f` | filter by type (Cleanable, Folders); `Esc` shows all |
+| `r` | scan again |
+| `?` | help |
+| `q` | quit |
+
+In **Folders**: `Enter` opens, `h` goes back, `/` filters by name, `s` `n` `C` sort by size, name
+or item count, `a` switches between disk and apparent size, `t` toggles folders-first, `g` changes
+the bars.
+
+## What is offered
+
+Only items of 10 MB or more.
+
+| Type | Found as |
+|---|---|
+| npm packages, Next.js build | `node_modules`, `.next` beside `package.json` |
+| Rust build | `target` beside `Cargo.toml` |
+| CocoaPods | `Pods` beside `Podfile` |
+| Python | `.venv` or `venv` with `pyvenv.cfg`, `__pycache__` |
+| App caches, logs | `~/Library/Caches/*`, `~/Library/Logs/*` (Apple's own caches are left alone) |
+| Xcode build data | `~/Library/Developer/Xcode/DerivedData/*` |
+| Download caches | npm, Cargo, Gradle, uv, Whisper, Torch Hub, HyperFrames |
+| Leftover installs | interrupted Codex runtime installs |
+| Old installers | `.dmg` `.pkg` `.iso` `.xip` in Downloads or Desktop, over 30 days old |
+
+**Big & old**: files of 100 MB or more, unused for 180 days.
+**Apps**: unused for 180 days, or never opened and added more than 60 days ago. macOS has no open
+record for some menu bar apps and extensions, so check before removing one.
+
+## Safety
+
+- Nothing is deleted. Items move to `~/.Trash`; space frees when you empty it.
+- Every move asks first. A folder holding a git repository asks twice and needs a capital `Y`.
+- A move never overwrites anything, and macOS refuses it if the path goes through a symlink.
+- Refused: anything outside your home folder, keys and `.git`, app data under `~/Library`
+  (caches and logs are allowed), hidden files, Photos and Music libraries, and files inside apps.
+- Apps leave only as whole bundles from `/Applications`. Safari never.
+- Games and models are listed only. Their own tools remove them.
+- Scanning never downloads iCloud files.
+- `u` works while `dt` is open. Later, drag items back out of the Trash.
+
+`dt` keeps the last scan's lists and folder sizes in `~/Library/Caches/dt/`.
+
+## Development
+
+```sh
+make          # list all targets
+make check    # unit tests, linter, release build, end-to-end run
+```
+
+The end-to-end run works on a throwaway home folder and refuses to type anything unless the
+program is looking at it.
+
+`make demo` records the screenshots and video again. It also needs `tmux`, `ffmpeg`
+(`brew install tmux ffmpeg`) and Pillow (`python3 -m pip install pillow`).
+
+See [Architecture](docs/architecture.md) and [Contributing](CONTRIBUTING.md).
+
+## Acknowledgements
+
+The scanner and the Folders view come from `bdu`, the disk usage analyzer in
+[Blood's repository](https://github.com/anomalyco/blood) (MIT).
+
+## License
+
+[MIT](LICENSE)

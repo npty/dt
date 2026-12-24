@@ -1,0 +1,38 @@
+/// Moving to the Trash and back. Nothing is ever deleted.
+namespace dt
+
+priv const RENAME_EXCL: u32 = 0x4
+
+/// The kernel fails the rename if any part of either path is a symlink.
+priv const RENAME_NOFOLLOW_ANY: u32 = 0x10
+
+pub struct Moved { from: str, to: str }
+
+pub fn move_no_replace(from: str, to: str) -> bool needs { Rename } fails { std.Malformed } {
+    provide { std.mem.Arena } {
+        Rename.exclusive(std.ffi.CStr.from_str(from)?, std.ffi.CStr.from_str(to)?, RENAME_EXCL | RENAME_NOFOLLOW_ANY) == 0
+    }
+}
+
+/// Where dt may move things from, and where they go.
+pub struct Places { home: str, apps: str, bin: str }
+
+pub fn discard(places: Places, path: str) -> Result<Moved, str> needs { Rename } {
+    let why = if path.starts_with("${places.apps}/") { app_refusal(places.apps, path) } else { trash_refusal(places.home, path) }
+    if why is .Some(reason) { return .Err(reason) }
+    let parts = path.split("/")
+    let leaf = parts[parts.len() - 1]
+    try {
+        for n in 0..1000 {
+            let target = if n == 0 { "${places.bin}/$leaf" } else { "${places.bin}/$leaf $n" }
+            if move_no_replace(path, target)? { return .Ok(Moved { from: path.clone(), to: target }) }
+        }
+        .Err("macOS would not move it")
+    } catch {
+        std.Malformed { .. } => .Err("path cannot be passed to macOS")
+    }
+}
+
+pub fn restore(m: Moved) -> bool needs { Rename } {
+    try { move_no_replace(m.to, m.from)? } catch { std.Malformed { .. } => false }
+}

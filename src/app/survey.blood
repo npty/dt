@@ -1,0 +1,72 @@
+/// Turns a folder scan into the lists the screen and the report show.
+namespace dt
+
+fn unix_now() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000_000i64 }
+
+struct Survey { tree: Tree, stats: ScanStats, cleaner: Cleaner, at: i64 }
+
+/// Without last-used dates: Spotlight answers only on the main thread, in [[finish]].
+struct Scanned { tree: Tree, stats: ScanStats, junk: Vec<Junk>, big: Vec<Junk>, apps: Vec<Junk>, games: Vec<Game>, models: Vec<Model>, grew: Growth, home: str, at: i64 }
+
+priv fn collect(move tree: Tree, stats: ScanStats, places: Places) -> Scanned needs { std.sys.Fs, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks, std.sys.Clock } {
+    let lim: Limits = Limits.standard()
+    let now: i64 = unix_now()
+    let Found { junk, big } = find_junk(tree, places.home, now, lim)
+    let apps: Vec<Junk> = match slim_scan(places.apps, lim.junk_min) {
+        .Ok(v) => { let (atree, _) = v; find_apps(atree, places.apps) },
+        .Err(_) => [],
+    }
+    let games: Vec<Game> = find_games(tree, now)
+    let models: Vec<Model> = find_models(tree, places.home, now)
+    let grew: Growth = growth(tree, places.home, now)
+    Scanned { tree, stats, junk, big, apps, games, models, grew, home: places.home.clone(), at: now }
+}
+
+priv fn finish(move raw: Scanned) -> Survey needs { CoreFoundation } {
+    let Scanned { tree, stats, junk, big, apps, games, models, grew, home, at } = move raw
+    let Growth { rows, since, change } = move grew
+    let lim: Limits = Limits.standard()
+    let old_big: Vec<Junk> = drop_recently_used(move big, false, at, lim.old_secs)
+    let old_apps: Vec<Junk> = drop_recently_used(move apps, true, at, lim.old_secs)
+    let cleaner: Cleaner = Cleaner.new(Found { junk, big: old_big }, move old_apps)
+    cleaner.games = move games
+    cleaner.models = move models
+    cleaner.grown = move rows
+    cleaner.since = since
+    cleaner.change = change
+    cleaner.home = home
+    Survey { tree, stats, cleaner, at }
+}
+
+priv fn keep_min(every_file: bool) -> u64 { if every_file { 0u64 } else { Limits.standard().junk_min } }
+
+fn survey(session: Session, progress: bool) -> Result<Survey, i32> needs { std.sys.Fs, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks, std.sys.Clock, CoreFoundation } {
+    let keep: u64 = keep_min(session.every_file)
+    let scanned: Result<(Tree, ScanStats), i32> = if progress { watched_scan(session.root, keep, "Scanning") } else { slim_scan(session.root, keep) }
+    match move scanned {
+        .Ok(v) => {
+            let (tree, stats) = v
+            if progress { show_step("Checking apps, games and last-used dates") }
+            let found: Survey = finish(collect(move tree, stats, session.places))
+            if progress { clear_step() }
+            .Ok(move found)
+        },
+        .Err(code) => .Err(code),
+    }
+}
+
+/// The same scan for a task running behind the screen: cancellable and silent.
+fn refresh(session: Session, plan: walk.FdPlan, prog: SlowProgress, done: std.sync.WaitFlag)
+    -> Result<Scanned, i32> needs { std.sys.Fs, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks, std.sys.Clock }
+{
+    defer done.notify_all()
+    match walk_all(session.root, keep_min(session.every_file), plan, prog) {
+        .Ok(v) => { let (tree, stats) = v; .Ok(collect(move tree, stats, session.places)) },
+        .Err(code) => .Err(code),
+    }
+}
+
+/// Saving is a convenience: if it fails, the next start scans first.
+fn remember(session: Session, found: Survey) -> bool needs { std.sys.Fs } {
+    try { save_lists(session.places, session.root, found.cleaner, found.tree.bytes_of(ROOT_ID, false), found.at)?; true } catch { std.sys.IoError { .. } => false }
+}

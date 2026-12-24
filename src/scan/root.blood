@@ -1,0 +1,272 @@
+/// Opening the folder a scan starts from. From Blood's `bdu`.
+namespace dt
+
+priv fn is_win_sep_mode(verbatim: bool, b: u8) -> bool {
+    if verbatim { b == '\\' } else { b == '/' || b == '\\' }
+}
+
+pub fn has_trailing_sep_bytes_in(flavor: std.path.PathFlavor, raw: [u8]) -> bool {
+    match flavor {
+        std.path.PathFlavor.Posix => raw.len > 1u64 && raw[raw.len - 1u64] == '/',
+        std.path.PathFlavor.Windows => {
+            if raw.len <= 1u64 { return false }
+            let wp: std.path.WinPrefix = std.path.parse_win_prefix(raw)
+            let verb: bool = std.path.win_kind_seps_literal(wp.kind)
+            let min_end: u64 = if wp.has_root { wp.root_end } else if wp.prefix_end > 0u64 { wp.prefix_end } else { 1u64 }
+            raw.len > min_end && is_win_sep_mode(verb, raw[raw.len - 1u64])
+        },
+    }
+}
+
+pub fn has_trailing_slash_bytes(raw: [u8]) -> bool { has_trailing_sep_bytes_in(std.path.host_flavor(), raw) }
+
+pub fn clean_root_bytes_in(flavor: std.path.PathFlavor, raw: [u8]) -> std.bytes.Bytes {
+    let end: u64 = raw.len
+    match flavor {
+        std.path.PathFlavor.Posix => {
+            while end > 1u64 && raw[end - 1u64] == '/' { end -= 1u64 }
+        },
+        std.path.PathFlavor.Windows => {
+            let wp: std.path.WinPrefix = std.path.parse_win_prefix(raw)
+            let verb: bool = std.path.win_kind_seps_literal(wp.kind)
+            let min_end: u64 = if wp.has_root { wp.root_end } else if wp.prefix_end > 0u64 { wp.prefix_end } else { 1u64 }
+            while end > min_end && is_win_sep_mode(verb, raw[end - 1u64]) { end -= 1u64 }
+        },
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(end)
+    if end > 0u64 { out.push_bytes(raw[0..end]) }
+    out
+}
+
+pub fn clean_root_bytes(raw: [u8]) -> std.bytes.Bytes { clean_root_bytes_in(std.path.host_flavor(), raw) }
+
+pub fn is_exact_dev_bytes(raw: [u8]) -> bool {
+    let i: u64 = 0u64; while i < raw.len && raw[i] == '/' { i += 1u64 }
+    if i == 0u64 { return false }
+    let end: u64 = raw.len; while end > i && raw[end - 1u64] == '/' { end -= 1u64 }
+    end - i == 3u64 && raw[i] == 'd' && raw[i + 1u64] == 'e' && raw[i + 2u64] == 'v'
+}
+
+priv fn is_dev_child_of_root(job: walk.DirJob, leaf: [u8]) -> bool {
+    let plen: u64 = job.full_len()
+    if plen == 0u64 || leaf.len != 3u64 || leaf[0] != 'd' || leaf[1] != 'e' || leaf[2] != 'v' { return false }
+    for i in 0..plen { if job.path_cstr.byte(i) != '/' { return false } }
+    true
+}
+
+priv fn probe_dev_fs_dev() -> Option<u64> needs { std.os.Libc } {
+    if std.os.target_os() >= 2u8 { return .None }
+    let stx: std.os.StatxBuf = std.os.zero_statx()
+    try {
+        let rdir: std.os.DirFd = std.os.DirFd.open_dir_nofollow("/")?; defer std.os.DirFd.close_quiet(move rdir)
+        let ddir: std.os.DirFd = std.os.DirFd.open_dir_nofollow("/dev")?; defer std.os.DirFd.close_quiet(move ddir)
+        let rd: u64 = stat_open_dir(rdir, mut stx, false)?.dev; let dd: u64 = stat_open_dir(ddir, mut stx, false)?.dev
+        if dd != rd { .Some(dd) } else { .None }
+    } catch { std.os.Errno { .. } => .None }
+}
+
+pub fn stat_open_dir(dir: std.os.DirFd, mut stx: std.os.StatxBuf, want_mtime: bool) -> RawDirMeta needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.target_os() == 0u8 {
+        dir.statx_self(if want_mtime { std.os.STATX_BLOCKS | std.os.STATX_MTIME } else { std.os.STATX_BLOCKS }, mut stx)?
+        RawDirMeta { own_dsize: u64_blocks_to_disk_bytes(stx.blocks), own_asize: 0u64, dev: stx.dev(), mtime: if want_mtime { stx.mtime_sec } else { 0i64 }, read_err: false, has_own: true, ino: stx.ino }
+    } else if std.os.target_os() == 1u8 {
+        let st: std.sys.CStat = try { dir.fstatat(".", STAT_FLAGS)? } catch {
+            std.os.Errno { code } => if code == std.os.EACCES { dir.borrow().fstat()? } else { fail std.os.Errno { code } },
+        }
+        RawDirMeta { own_dsize: stat_disk_bytes(st), own_asize: 0u64, dev: std.sys.stat_dev(st), mtime: std.sys.stat_mtime(st).sec, read_err: false, flags_extra: darwin_stat_extra_flags(std.sys.stat_flags(st)), has_own: true, ino: std.sys.stat_ino(st) }
+    } else if std.os.target_os() == 2u8 {
+        let st: std.sys.CStat = dir.borrow().fstat()?
+        RawDirMeta { own_dsize: stat_disk_bytes(st), own_asize: 0u64, dev: std.sys.stat_dev(st), mtime: if want_mtime { std.sys.stat_mtime(st).sec } else { 0i64 }, read_err: false, flags_extra: 0u16, has_own: true, ino: std.sys.stat_ino(st) }
+    } else {
+        let st: std.sys.CStat = try { dir.fstatat(".", STAT_FLAGS)? } catch {
+            std.os.Errno { code } => if code == std.os.EACCES { dir.borrow().fstat()? } else { fail std.os.Errno { code } },
+        }
+        RawDirMeta { own_dsize: stat_disk_bytes(st), own_asize: 0u64, dev: std.sys.stat_dev(st), mtime: if want_mtime { std.sys.stat_mtime(st).sec } else { 0i64 }, read_err: false, flags_extra: 0u16, has_own: true, ino: std.sys.stat_ino(st) }
+    }
+}
+
+priv fn follow_stat_flags() -> i32 { if std.os.target_os() == 1u8 { std.os.AT_REALDEV } else { 0 } }
+
+priv fn lstat_via_parent_bytes_follow(raw_path: [u8], follow: bool) -> Result<std.sys.CStat, i32> needs { std.os.Libc } {
+    let flags: i32 = if follow { follow_stat_flags() } else { STAT_FLAGS }
+    if raw_path.len == 0u64 { return .Err(std.os.ENOENT) }
+    let cwd: std.os.DirFd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+    let direct: Result<std.sys.CStat, i32> = try { .Ok(cwd.fstatat_bytes(raw_path, flags)?) } catch { std.os.Errno { code } => .Err(code) }
+    let _: i32 = std.os.DirFd.into_raw(move cwd)
+    match direct {
+        .Ok(st) => return .Ok(st),
+        .Err(code) => if std.os.target_os() == 2u8 || code != std.os.ENAMETOOLONG { return .Err(code) },
+    }
+    if raw_path.len == 1u64 && raw_path[0] == '/' {
+        return try {
+            let pdir: std.os.DirFd = std.os.DirFd.open_dir_bytes("/")?
+            defer std.os.DirFd.close_quiet(move pdir)
+            .Ok(pdir.fstatat(".", flags)?)
+        } catch { std.os.Errno { code } => .Err(code) }
+    }
+    let (p_slice, l_slice) = match std.bytes.rfind_byte(raw_path, '/') {
+        .None => (raw_path[0..0], raw_path),
+        .Some(last_sl) => if last_sl == 0u64 {
+            (raw_path[0..1], raw_path[1..raw_path.len])
+        } else {
+            (raw_path[0..last_sl], raw_path[(last_sl + 1u64)..raw_path.len])
+        },
+    }
+    try {
+        let pdir: std.os.DirFd = if p_slice.len == 0u64 { std.os.DirFd.open_dir_bytes(".")? } else { std.os.DirFd.open_path_bytes(p_slice, true)? }
+        defer std.os.DirFd.close_quiet(move pdir)
+        .Ok(pdir.fstatat_bytes(l_slice, flags)?)
+    } catch { std.os.Errno { code } => .Err(code) }
+}
+
+pub fn lstat_via_parent_bytes(raw_path: [u8]) -> Result<std.sys.CStat, i32> needs { std.os.Libc } {
+    lstat_via_parent_bytes_follow(raw_path, false)
+}
+
+priv fn failed_dir_meta_from_cstat(opts: ScanOpts, st: std.sys.CStat, root_dev: u64, err_code: i32) -> RawDirMeta {
+    if mode_to_kind(std.sys.stat_mode(st)) is EntryKind.Dir {
+        let dev: u64 = std.sys.stat_dev(st)
+        let fl: u32 = if std.os.target_os() == 1u8 { std.sys.stat_flags(st) } else { 0u32 }
+        if !(std.os.target_os() == 1u8 && is_darwin_firmlink(fl, opts.one_file_system)) && !is_other_fs(opts.one_file_system, dev, root_dev) {
+            return RawDirMeta { own_dsize: stat_disk_bytes(st), own_asize: 0u64, dev, mtime: std.sys.stat_mtime(st).sec, read_err: true, flags_extra: stat_extra_flags(st), has_own: true, errno_code: err_code, ino: std.sys.stat_ino(st) }
+        }
+    }
+    RawDirMeta { own_dsize: 0u64, own_asize: 0u64, dev: root_dev, mtime: 0i64, read_err: true, errno_code: err_code }
+}
+
+priv fn open_active_job(
+    opts: ScanOpts, move active: walk.ActiveDirJob, root_dev: u64,
+    pins: std.os.DirPinPool, mut st: std.sys.CStat,
+) -> (walk.DirJob, Result<std.os.DirFd, RawDirMeta>) needs { std.os.Libc } {
+    let walk.ActiveDirJob { job, parent_dir } = move active
+    match move parent_dir {
+        .Some(pdir) => {
+            let loff: u64 = job.leaf_off.to_u64(); let nlen: u64 = job.leaf_len()
+            let res: Result<std.os.DirFd, i32> = try { .Ok(if job.follow_self { pdir.open_dir_at_in(job.path_cstr, loff, nlen)? } else { pdir.open_dir_at_nofollow_in(job.path_cstr, loff, nlen)? }) } catch { std.os.Errno { code } => .Err(code) }
+            match move res {
+                .Ok(dir) => { std.os.DirFd.close_quiet(move pdir); return (job, .Ok(dir)) },
+                .Err(code) => if code == std.os.EMFILE {
+                    std.os.DirFd.close_quiet(move pdir)
+                } else {
+                    let err_own: RawDirMeta = if job.need_own_stat {
+                        if (try { pdir.fstatat_in(job.path_cstr, loff, nlen, mut st, STAT_FLAGS)?; true } catch { std.os.Errno { .. } => false }) {
+                            failed_dir_meta_from_cstat(opts, st, root_dev, code)
+                        } else { RawDirMeta { own_dsize: 0u64, own_asize: 0u64, dev: root_dev, mtime: 0i64, read_err: true, errno_code: code } }
+                    } else { RawDirMeta { own_dsize: job.pre_own_dsize, own_asize: 0u64, dev: job.known_dev, mtime: 0i64, read_err: true, has_own: false, errno_code: code, ino: job.known_ino } }
+                    std.os.DirFd.close_quiet(move pdir)
+                    return (job, .Err(err_own))
+                },
+            }
+        }
+        .None => (),
+    }
+    if job.follow_self && job.parent_pin is .Some(pin) {
+        pins.release(pin); job.parent_pin = .None
+    }
+    if job.parent_pin is .Some(pin) {
+        job.parent_pin = .None
+        let loff: u64 = job.leaf_off.to_u64(); let nlen: u64 = job.leaf_len()
+        let res: Result<std.os.DirFd, i32> = try { .Ok(pins.open_dir_at_nofollow_in(pin, job.path_cstr, loff, nlen)?) } catch { std.os.Errno { code } => .Err(code) }
+        match res {
+            .Ok(dir) => { pins.release(pin); return (job, .Ok(dir)) },
+            .Err(code) => if code == std.os.EMFILE {
+                pins.release(pin)
+            } else {
+                let err_own: RawDirMeta = if job.need_own_stat {
+                    if (try { pins.fstatat_in(pin, job.path_cstr, loff, nlen, mut st, STAT_FLAGS)?; true } catch { std.os.Errno { .. } => false }) {
+                        failed_dir_meta_from_cstat(opts, st, root_dev, code)
+                    } else { RawDirMeta { own_dsize: 0u64, own_asize: 0u64, dev: root_dev, mtime: 0i64, read_err: true, errno_code: code } }
+                } else { RawDirMeta { own_dsize: job.pre_own_dsize, own_asize: 0u64, dev: job.known_dev, mtime: 0i64, read_err: true, has_own: false, errno_code: code, ino: job.known_ino } }
+                pins.release(pin)
+                return (job, .Err(err_own))
+            },
+        }
+    }
+    let flen: u64 = job.full_len()
+    let res: Result<std.os.DirFd, i32> = try { .Ok(std.os.DirFd.open_path_bytes(job.path_cstr.view_range(0u64, flen), job.follow_self)?) } catch { std.os.Errno { code } => .Err(code) }
+    match res {
+        .Ok(dir) => (job, .Ok(dir)),
+        .Err(code) => {
+            let err_own: RawDirMeta = if job.need_own_stat {
+                match lstat_via_parent_bytes(job.path_cstr.view_range(0u64, flen)) {
+                    .Ok(st_f) => failed_dir_meta_from_cstat(opts, st_f, root_dev, code),
+                    .Err(_) => RawDirMeta { own_dsize: 0u64, own_asize: 0u64, dev: root_dev, mtime: 0i64, read_err: true, errno_code: code },
+                }
+            } else { RawDirMeta { own_dsize: job.pre_own_dsize, own_asize: 0u64, dev: job.known_dev, mtime: 0i64, read_err: true, has_own: false, errno_code: code, ino: job.known_ino } }
+            (job, .Err(err_own))
+        },
+    }
+}
+
+pub struct RootProbe {
+    clean: str, clean_raw: std.bytes.Bytes, kern_dev: Option<u64>,
+    follow_root: bool, can_open_dir: bool, root_is_kernfs: bool, root_is_cache: bool,
+    root_err: bool, root_errno: i32, root_kind: EntryKind,
+    own_d: u64, own_a: u64, mtime: i64, root_dev: u64, extra: u16, root_ino: u64,
+}
+
+/// Test hook, called before each folder is opened.
+pub trait OpenHook {
+    fn before_open(h: Self, path: [u8]);
+}
+
+@derive(Copy)
+pub struct NoOpenHook {}
+
+impl OpenHook for NoOpenHook {
+    fn before_open(h: Self, path: [u8]) { let _ = h; let _ = path }
+}
+
+pub fn probe_root_bytes_with_hook<H: OpenHook + ?Discard>(raw_root: [u8], opts: view ScanOpts, want_mtime: bool, hook: H) -> RootProbe needs { std.os.Libc } {
+    let has_trail: bool = has_trailing_slash_bytes(raw_root)
+    let follow_root: bool = has_trail || opts.deref || opts.deref_args
+    let clean_raw: std.bytes.Bytes = clean_root_bytes(raw_root)
+    let clean: str = bytes_to_str_lossy(clean_raw, 0u64, clean_raw.len())
+    let kern_dev: Option<u64> = if opts.exclude_kernfs { probe_dev_fs_dev() } else { .None }
+    let can_open_dir: bool = false; let root_is_kernfs: bool = false; let root_is_cache: bool = false; let open_errno: i32 = 0; let stat_errno: i32 = 0
+    let stx: std.os.StatxBuf = std.os.zero_statx(); let root_meta_opt: Option<RawDirMeta> = .None; let root_kind: EntryKind = EntryKind.Dir
+    let root_ino: u64 = 0u64
+    hook.before_open(if follow_root { raw_root } else { clean_raw.view_of() })
+    try {
+        let rdir: std.os.DirFd = if follow_root { std.os.DirFd.open_dir_bytes(raw_root)? } else { std.os.DirFd.open_dir_nofollow_bytes(clean_raw.view_of())? }
+        can_open_dir = true
+        let r: Option<RawDirMeta> = try { .Some(stat_open_dir(rdir, mut stx, want_mtime)?) } catch { std.os.Errno { code } => { stat_errno = code; .None } }
+        if r is .Some(rm) { root_ino = rm.ino; root_kind = EntryKind.Dir }
+        if opts.exclude_kernfs && std.os.target_os() < 2u8 && (rdir.is_linux_kernfs() || is_exact_dev_bytes(clean_raw.view_of()) || (match r { .Some(rm) => kern_dev == .Some(rm.dev), .None => false })) { root_is_kernfs = true }
+        if opts.exclude_caches && (r is .Some(_)) && verify_cachedir_tag(rdir) { root_is_cache = true }
+        std.os.DirFd.close_quiet(move rdir); root_meta_opt = r
+    } catch {
+        std.os.Errno { code } => {
+            open_errno = code
+            if has_trail && code != std.os.EACCES && code != std.os.EPERM { stat_errno = code } else {
+                match lstat_via_parent_bytes_follow(clean_raw.view_of(), follow_root) {
+                    .Ok(st) => {
+                        root_kind = mode_to_kind(std.sys.stat_mode(st))
+                        root_ino = std.sys.stat_ino(st)
+                        root_meta_opt = .Some(RawDirMeta {
+                            own_dsize: stat_disk_bytes(st), own_asize: if root_kind is EntryKind.Dir { 0u64 } else { stat_apparent_bytes(st) },
+                            dev: std.sys.stat_dev(st), mtime: std.sys.stat_mtime(st).sec, read_err: false, flags_extra: stat_extra_flags(st), has_own: true, ino: root_ino,
+                        })
+                    },
+                    .Err(p_code) => { stat_errno = if p_code != 0 { p_code } else { code } },
+                }
+            }
+        },
+    }
+    let skipped_root: bool = root_is_kernfs || root_is_cache
+    let (own_d, own_a, mtime, root_dev, extra, root_err) = match root_meta_opt {
+        .Some(rm) => (if skipped_root { 0u64 } else { rm.own_dsize }, if skipped_root { 0u64 } else { rm.own_asize }, rm.mtime, rm.dev, rm.flags_extra, false),
+        .None => (0u64, 0u64, 0i64, 0u64, 0u16, true),
+    }
+    let root_errno: i32 = if root_err { if stat_errno != 0 { stat_errno } else { std.os.ENOENT } }
+        else if (root_kind is EntryKind.Dir) && !skipped_root && !can_open_dir { if open_errno != 0 { open_errno } else { std.os.EACCES } }
+        else { 0 }
+    RootProbe { clean, clean_raw, kern_dev, follow_root, can_open_dir, root_is_kernfs, root_is_cache, root_err, root_errno, root_kind, own_d, own_a, mtime, root_dev, extra, root_ino }
+}
+
+pub fn make_root_job_bytes(raw_root: [u8], p: view RootProbe) -> walk.DirJob {
+    let pc: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw_root.len + 1u64)
+    if p.follow_root { pc.push_bytes(raw_root) } else { pc.push_bytes(p.clean_raw.view_of()) }
+    let end: u32 = pc.len().to_u32(); pc.push_byte(0u8)
+    walk.DirJob { ticket: 0u32, parent_ticket: 0u32, entry_ord: 0u32, depth: 0u32, parent_pin: .None, known_dev: p.root_dev, pre_own_dsize: p.own_d, path_cstr: pc, leaf_off: end, rel_off: end, need_own_stat: false, follow_self: p.follow_root, known_ino: p.root_ino }
+}

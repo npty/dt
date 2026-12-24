@@ -1,0 +1,95 @@
+/// The interactive loops: the saved lists while a scan runs, then the live screen.
+namespace dt
+
+priv const ANIMATION_NS: u64 = 80_000_000u64
+
+/// Shows `old`, the saved lists, until a new scan is ready. `.Err(EINTR)` means the user quit.
+fn run_preview(mut h: terminal.Host, mut old: Cleaner, session: Session) -> Result<Survey, i32>
+    needs { terminal.HostSys, std.sys.Fs, std.os.Libc, std.os.ExitCleanup, walk.DarwinBulkSys, std.tasks.Tasks, std.sys.Clock, CoreFoundation }
+{
+    let con: Console = Console.open(h)
+    old.set_terminal(con.grid.cols, con.grid.rows)
+    let plan: walk.FdPlan = scan_plan()
+    let prog: SlowProgress = SlowProgress.new(plan.workers, std.perf.now_ns(), SLOW_SCAN_INTERVAL_NS, true)
+    let done: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    let result: Result<Scanned, i32> = scope {
+        let task = fork { refresh(session, plan, prog, done) }
+        let tick: u64 = 0u64
+        let quit: bool = false
+        while !quit && !done.is_set() {
+            let (files, _, _) = SlowProgress.live(prog)
+            terminal.clear(mut con.grid)
+            paint_preview(mut con.grid, old, session.places.home, tick, files)
+            tick += 1u64
+            if !con.flush(mut h) || !con.read(mut h, std.perf.now_ns() + ANIMATION_NS) { quit = true }
+            while !quit {
+                let ev: terminal.Event = con.next()
+                if ev is terminal.Event.None { break }
+                if ev is terminal.Event.Resize { .. } { old.set_terminal(con.grid.cols, con.grid.rows) }
+                else if old.on_preview_event(ev) == Action.Quit { quit = true }
+            }
+        }
+        if quit { SlowProgress.cancel(prog) }
+        let joined: Result<Scanned, i32> = match std.tasks.Task.join<Result<Scanned, i32>, std.tasks.NoError>(move task) {
+            Result.Ok { value } => value,
+            Result.Err { .. } => .Err(std.os.EINTR),
+        }
+        if quit { .Err(std.os.EINTR) } else { joined }
+    }
+    std.sync.WaitFlag.close(move done)
+    SlowProgress.close(move prog)
+    match move result {
+        .Ok(raw) => { let fresh: Survey = finish(move raw); fresh.cleaner.resume(old); .Ok(move fresh) },
+        .Err(code) => .Err(code),
+    }
+}
+
+priv fn run_screen(mut h: terminal.Host, mut found: Survey, mut br: BrowserState, places: Places, mut undo: Vec<Vec<Moved>>) -> Action
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, Rename }
+{
+    let con: Console = Console.open(h)
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    found.cleaner.set_terminal(con.grid.cols, con.grid.rows)
+    br.set_rows(con.grid.rows)
+    br.refresh(found.tree)
+    let end: Action = Action.None
+    let dirty: bool = true
+    while end == Action.None {
+        if dirty {
+            terminal.clear(mut con.grid)
+            paint_cleaner(mut con.grid, found.cleaner, found.tree, br, found.stats, places.home, mut scratch)
+            if !con.flush(mut h) { break }
+            dirty = false
+        }
+        if !con.read(mut h, 0u64) { break }
+        while end == Action.None {
+            let ev: terminal.Event = con.next()
+            if ev is terminal.Event.None { break }
+            dirty = true
+            if ev is terminal.Event.Resize { .. } {
+                found.cleaner.set_terminal(con.grid.cols, con.grid.rows)
+                br.set_rows(con.grid.rows)
+                br.refresh(found.tree)
+                continue
+            }
+            match found.cleaner.on_event(mut br, found.tree, ev) {
+                Action.Quit => { end = Action.Quit },
+                Action.Rescan => { end = Action.Rescan },
+                Action.Move => { move_picks(mut found.cleaner, mut found.tree, places, mut undo); br.retype(found.tree); br.refresh(found.tree) },
+                Action.Undo => undo_last(mut found.cleaner, mut undo),
+                Action.None => (),
+            }
+        }
+    }
+    if end == Action.None { Action.Quit } else { end }
+}
+
+fn browse(mut h: terminal.Host, move found: Survey, session: Session, mut undo: Vec<Vec<Moved>>) -> Action
+    needs { terminal.HostSys, std.sys.Fs, std.os.Libc, std.os.ExitCleanup, Rename }
+{
+    let _ = remember(session, found)
+    let br: BrowserState = BrowserState.new()
+    let act: Action = run_screen(mut h, mut found, mut br, session.places, mut undo)
+    let _ = remember(session, found)
+    act
+}

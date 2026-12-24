@@ -1,0 +1,68 @@
+/// Saved lists.
+namespace dt
+
+test "saved lists come back whole, without moved items, and only for the same folders" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("dt-cache")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let home = std.sys.Fs.resolve(tmp.path())?
+        let places = Places { home: home.clone(), apps: "$home/apps", bin: "$home/.Trash" }
+        let c = Cleaner.new(Found { junk: [item("$home/a b\nc", 7u64), item("$home/moved", 9u64)], big: [item("$home/film", 3u64)] }, [item("$home/apps/X.app", 2u64)])
+        c.junk[1u64].gone = true
+        c.junk[0u64].marked = true
+        c.games = [Game { name: "G", bytes: 11u64, days_ago: .Some(2i64), place: "Mac Steam" }, Game { name: "H", bytes: 1u64, days_ago: .None, place: "Mac Steam" }]
+        assert load_lists(places, home, 100i64).is_none()
+        save_lists(places, home, c, 1234u64, 1000i64)?
+        let .Some(back) = load_lists(places, home, 1000i64 + 2i64 * 86400i64) else { assert false; return }
+        assert back.junk.len() == 1u64 && back.big.len() == 1u64 && back.apps.len() == 1u64 && back.games.len() == 2u64
+        assert back.junk[0u64].path == "$home/a b\nc" && back.junk[0u64].bytes == 7u64 && back.junk[0u64].has_git
+        assert back.junk[0u64].why == "npm packages" && !back.junk[0u64].marked
+        assert back.games[0u64].days_ago == .Some(4i64) && back.games[1u64].days_ago.is_none()
+        let .Some(cached) = back.cached else { assert false; return }
+        assert cached.total == 1234u64 && cached.root == home && cached.age == 172800i64
+        assert load_lists(places, "$home/other", 1000i64).is_none()
+        assert load_lists(Places { home: home.clone(), apps: "$home/else", bin: "$home/.Trash" }, home, 1000i64).is_none()
+
+        // A file cut short is ignored altogether.
+        let file = cache_file(home, home)
+        let whole = std.sys.Fs.read_text(file)?
+        std.sys.write_text(file, whole[0u64..whole.len - 20u64])?
+        assert load_lists(places, home, 1000i64).is_none()
+        assert age_text(5i64) == "just now" && age_text(300i64) == "5 min ago" && age_text(7200i64) == "2 h ago" && age_text(172800i64) == "2 d ago"
+    }
+}
+
+test "saved lists keep models, growth and project age" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("dt-cache2")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let home = std.sys.Fs.resolve(tmp.path())?
+        let places = Places { home: home.clone(), apps: "$home/apps", bin: "$home/.Trash" }
+        let first = item("$home/p/node_modules", 7u64)
+        first.idle = 40i64
+        let c = Cleaner.new(Found { junk: [first, item("$home/q", 3u64)], big: [] }, [])
+        c.models = [Model { name: "m:1", bytes: 5u64, days: 3i64, store: "Ollama", place: "$home/.ollama/models", tags: ["m:1", "m:2"] },
+            Model { name: "n", bytes: 4u64, days: -1i64, store: "MTPLX", place: "$home/n", tags: [] }]
+        c.grown = [Grown { path: "$home/g", bytes: 9u64, delta: 2u64, node: .None }]
+        c.since = 60i64; c.change = -500i64
+        save_lists(places, home, c, 1u64, 1000i64)?
+        let .Some(back) = load_lists(places, home, 1000i64 + 2i64 * 86400i64) else { assert false; return }
+        assert back.junk.len() == 2u64 && back.junk[0u64].idle == 42i64 && back.junk[1u64].idle == -1i64
+        assert back.models.len() == 2u64 && back.models[0u64].tags.len() == 2u64 && back.models[0u64].days == 5i64 && back.models[1u64].days == -1i64
+        assert back.grown.len() == 1u64 && back.grown[0u64].delta == 2u64 && back.since == 172860i64 && back.change == -500i64
+    }
+}
+
+test "saved lists from another format are ignored" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("dt-garbled")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let home = std.sys.Fs.resolve(tmp.path())?
+        let places = Places { home: home.clone(), apps: "$home/apps", bin: "$home/.Trash" }
+        std.sys.Fs.make_dir_all("$home/Library/Caches/dt")?
+        for text in ["", "not a list", "dt0\0$home\0${places.apps}\x001\x002\0end"] {
+            std.sys.write_text(cache_file(home, home), text)?
+            assert load_lists(places, home, 100i64).is_none()
+        }
+    }
+}

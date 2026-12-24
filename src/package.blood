@@ -1,13 +1,11 @@
-/// `bdu`: fast, pure-Blood interactive & agent-friendly disk usage analyzer.
-/// Zero `unsafe`, zero `.copy()`, zero `.c` files in `apps/bdu/`.
+/// `dt`: a terminal disk cleaner for macOS.
 Package {
-    name: "bdu"
+    name: "dt"
     src: "."
-    entry: "bdu.main"
+    entry: "dt.main"
     deps: [Dep { name: "terminal", source: .Blood, caps: [.Env, .Tty], allow_ffi: true }, Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }]
     test_deps: [Dep { name: "verify", source: .Blood }]
-    // No C symbol of its own: Darwin's `getattrlistbulk` binding lives in `pkg/walk`. The block
-    // stays because `std.os.Libc` (which every test provides) is an FFI layer.
+    // macOS calls. The walk package declares its own.
     ffi: Ffi {
         symbols: ["MDItemCreate", "MDItemCopyAttribute", "CFStringCreateWithCString", "CFDateGetAbsoluteTime", "CFRelease", "setiopolicy_np", "getiopolicy_np", "renamex_np"]
         macos: Link { frameworks: ["CoreServices", "CoreFoundation"] }

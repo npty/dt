@@ -1,0 +1,157 @@
+/// The state of the cleanup screen: which view, which rows, what is marked.
+namespace dt
+
+@derive(std.Eq, std.Show, Copy) pub enum Tab { Cleanable, Big, Apps, Folders, Games, Models, Grown }
+@derive(std.Eq, std.Show, Copy) pub enum Dialog { None, ConfirmMove, ConfirmGit, Help, PickKind, PickFileType, ModelInfo }
+@derive(std.Eq, std.Show, Copy) pub enum Action { None, Quit, Move, Undo, Rescan }
+
+pub struct Pick { path: str, bytes: u64, has_git: bool, node: Option<NodeId> }
+
+pub struct Cleaner {
+    tab: Tab, junk: Vec<Junk>, big: Vec<Junk>, apps: Vec<Junk>,
+    cursor: u64 = 0u64, scroll: u64 = 0u64, dialog: Dialog = Dialog.None, picks: Vec<Pick> = [],
+    status: str = "", cols: u64 = 80u64, rows: u64 = 24u64, games: Vec<Game> = [],
+    // Set while the lists are the saved ones of an earlier scan: looking only.
+    cached: Option<Cached> = .None,
+    // The one type the Cleanable view is narrowed to (empty: all), and the row of the type list.
+    kind: str = "", pick_at: u64 = 0u64,
+    // The rows of the file-type list while it is open over the Folders view.
+    types: Vec<KindRow> = [],
+    models: Vec<Model> = [], grown: Vec<Grown> = [], since: i64 = -1i64, change: i64 = 0i64,
+    // The text of the box that says how to remove a model.
+    info: Vec<str> = [], home: str = "",
+}
+
+/// The confirmation must be fully visible before anything can be moved.
+pub const DIALOG_MIN_COLS: u64 = 60u64
+
+pub const DIALOG_MIN_ROWS: u64 = 16u64
+
+pub fn Cleaner.new(move found: Found, move apps: Vec<Junk>) -> Cleaner {
+    let Found { junk, big } = move found
+    Cleaner { tab: Tab.Cleanable, junk, big, apps }
+}
+
+priv fn visible(items: [Junk]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..items.len { if !items[i].gone { out.push(i) } }
+    out
+}
+
+priv fn of_kind(item: Junk, kind: str) -> bool { kind.len == 0u64 || item.why == kind }
+
+priv fn visible_of(items: [Junk], kind: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..items.len { if !items[i].gone && of_kind(items[i], kind) { out.push(i) } }
+    out
+}
+
+pub struct KindRow { name: str, count: u64, bytes: u64 }
+
+pub fn Cleaner.kinds(c: Cleaner) -> Vec<KindRow> {
+    let out: Vec<KindRow> = []
+    for i in 0..c.junk.len() {
+        if c.junk[i].gone { continue }
+        let at: u64 = for k in 0..out.len() { if out[k].name == c.junk[i].why { break k } } else { out.len() }
+        if at == out.len() { out.push(KindRow { name: c.junk[i].why.clone(), count: 0u64, bytes: 0u64 }) }
+        out[at].count += 1u64
+        out[at].bytes = add_sat(out[at].bytes, c.junk[i].bytes)
+    }
+    out.sort_unstable_by(|a: KindRow, b: KindRow| -> std.Ordering { b.bytes.cmp(a.bytes).then(a.name.cmp(b.name)) })
+    out
+}
+
+pub fn Cleaner.shown(c: Cleaner) -> Vec<u64> {
+    match c.tab {
+        Tab.Cleanable => visible_of(c.junk.view_of(), c.kind), Tab.Big => visible(c.big.view_of()),
+        Tab.Apps => visible(c.apps.view_of()), Tab.Folders => [],
+        Tab.Games => upto(c.games.len()), Tab.Models => upto(c.models.len()), Tab.Grown => upto(c.grown.len()),
+    }
+}
+
+priv fn upto(n: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..n { out.push(i) }
+    out
+}
+
+/// What names a row, so the cursor can find it again in fresh lists.
+priv fn Cleaner.row_key(c: Cleaner, i: u64) -> str {
+    match c.tab {
+        Tab.Games => c.games[i].name.clone(), Tab.Models => c.models[i].name.clone(), Tab.Grown => c.grown[i].path.clone(),
+        _ => c.items_of()[i].path.clone(),
+    }
+}
+
+priv fn marked_total(items: [Junk], kind: str) -> (u64, u64) {
+    let n: u64 = 0u64; let bytes: u64 = 0u64
+    for i in 0..items.len { if items[i].marked && !items[i].gone && of_kind(items[i], kind) { n += 1u64; bytes = add_sat(bytes, items[i].bytes) } }
+    (n, bytes)
+}
+
+priv fn listed_total(items: [Junk]) -> u64 {
+    let bytes: u64 = 0u64
+    for i in 0..items.len { if !items[i].gone { bytes = add_sat(bytes, items[i].bytes) } }
+    bytes
+}
+
+/// Only rows the filter shows are picked, so nothing out of sight is ever moved.
+priv fn picks_of(items: [Junk], in_home_tree: bool, kind: str) -> Vec<Pick> {
+    let out: Vec<Pick> = []
+    for i in 0..items.len {
+        if items[i].marked && !items[i].gone && of_kind(items[i], kind) {
+            let node: Option<NodeId> = if in_home_tree { .Some(items[i].node) } else { .None }
+            out.push(Pick { path: items[i].path.clone(), bytes: items[i].bytes, has_git: items[i].has_git, node })
+        }
+    }
+    out
+}
+
+priv fn toggle(mut items: Vec<Junk>, i: u64) { items[i].marked = !items[i].marked }
+
+fn Cleaner.items_of(c: Cleaner) -> [Junk] {
+    match c.tab { Tab.Big => c.big.view_of(), Tab.Apps => c.apps.view_of(), _ => c.junk.view_of() }
+}
+
+priv fn Cleaner.under_cursor(c: Cleaner) -> str {
+    let rows: Vec<u64> = c.shown()
+    if c.cursor >= rows.len() { return "" }
+    c.row_key(rows[c.cursor])
+}
+
+pub fn Cleaner.resume(mut c: Cleaner, before: Cleaner) {
+    c.tab = before.tab
+    // Keep the chosen type, and an open type list on the same row, if they still exist.
+    let kinds: Vec<KindRow> = c.kinds()
+    c.kind = for k in 0..kinds.len() { if kinds[k].name == before.kind { break before.kind.clone() } } else { "" }
+    if before.dialog == Dialog.PickKind {
+        let were: Vec<KindRow> = before.kinds()
+        let want_kind: str = if before.pick_at > 0u64 && before.pick_at <= were.len() { were[before.pick_at - 1u64].name.clone() } else { "" }
+        c.pick_at = for k in 0..kinds.len() { if kinds[k].name == want_kind { break k + 1u64 } } else { 0u64 }
+        c.dialog = Dialog.PickKind
+    }
+    c.set_terminal(before.cols, before.rows)
+    let want: str = before.under_cursor()
+    let rows: Vec<u64> = c.shown()
+    c.cursor = before.cursor
+    for at in 0..rows.len() {
+        if c.row_key(rows[at]) == want { c.cursor = at; break }
+    }
+    c.follow()
+    c.status = "up to date · marking is on"
+}
+
+priv fn mark_gone(mut items: Vec<Junk>, path: str, gone: bool) {
+    let below = "$path/"
+    for i in 0..items.len() {
+        if items[i].path == path || items[i].path.starts_with(below) { items[i].gone = gone; items[i].marked = false }
+    }
+}
+
+/// Hides `path` and everything listed inside it, or shows it again.
+pub fn Cleaner.set_gone(mut c: Cleaner, path: str, gone: bool) {
+    mark_gone(mut c.junk, path, gone)
+    mark_gone(mut c.big, path, gone)
+    mark_gone(mut c.apps, path, gone)
+    c.follow()
+}

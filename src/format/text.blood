@@ -1,0 +1,152 @@
+/// Sizes and names as safe terminal text.
+namespace dt
+
+@inline pub fn add_sat(a: u64, b: u64) -> u64 { if std.u64.MAX - a < b { std.u64.MAX } else { a + b } }
+
+@inline
+pub fn scale_ratio(part: u64, total: u64, scale: u64, round: bool) -> u64 {
+    if total == 0u64 || scale == 0u64 { return 0u64 }
+    let lim: u64 = (std.u64.MAX / 2u64) / scale
+    let p: u64 = part; let t: u64 = total
+    while p > lim || t > std.u64.MAX / 2u64 { p >>= 1u64; t = if t > 1u64 { t >> 1u64 } else { 1u64 } }
+    (p * scale + (if round { t / 2u64 } else { 0u64 })) / t
+}
+
+pub fn clamp_utf8_prefix(raw: [u8], max_len: u64) -> u64 {
+    if raw.len <= max_len { return raw.len }
+    let k: u64 = max_len
+    while k > 0u64 && (raw[k] & 0xC0u8) == 0x80u8 { k -= 1u64 }
+    k
+}
+
+@inline(always) priv fn is_ascii_printable(raw: [u8]) -> bool {
+    for i in 0..raw.len { let b: u8 = raw[i]; if b < 32u8 || b >= 127u8 { return false } }
+    true
+}
+
+priv fn push_utf8_sanitized(raw: [u8], max_bytes: u64, escape_ctrl: bool, mut out: std.bytes.Bytes) -> u64 {
+    let start: u64 = out.len()
+    if is_ascii_printable(raw) {
+        let take: u64 = if raw.len <= max_bytes { raw.len } else { max_bytes }
+        out.push_bytes(raw[0..take]); return take
+    }
+    if std.bytes.is_valid_utf8(raw) && (!escape_ctrl || !has_ctrl_bytes(raw)) {
+        let take: u64 = clamp_utf8_prefix(raw, max_bytes)
+        out.push_bytes(raw[0..take])
+        return take
+    }
+    let i: u64 = 0u64
+    while i < raw.len {
+        let avail: u64 = max_bytes - (out.len() - start)
+        let b: u8 = raw[i]
+        if escape_ctrl && (b < ' ' || b == 127u8) {
+            if !push_ctrl_esc(mut out, b, avail) { break }
+            i += 1u64
+            continue
+        }
+        let step: u64 = try { std.bytes.utf8_step(raw, i)? } catch { std.Malformed { .. } => 0u64 }
+        if escape_ctrl && step == 2u64 && is_c1_pair(b, raw[i + 1u64]) {
+            if !push_ctrl_esc(mut out, raw[i + 1u64], avail) { break }
+            i += 2u64
+        } else if step > 0u64 {
+            if step > avail { break }
+            out.push_bytes(raw[i..(i + step)])
+            i += step
+        } else {
+            if avail < 3u64 { break }
+            out.push_byte(0xEFu8); out.push_byte(0xBFu8); out.push_byte(0xBDu8)
+            i += 1u64
+        }
+    }
+    out.len() - start
+}
+
+pub fn bytes_to_str_lossy(b: std.bytes.Bytes, from: u64, to: u64) -> str {
+    if to <= from { return "" }
+    std.text.from_utf8_lossy(b.view_range(from, to))
+}
+
+
+
+@inline priv fn is_c1_pair(b0: u8, b1: u8) -> bool { b0 == 0xC2u8 && b1 >= 0x80u8 && b1 <= 0x9Fu8 }
+priv fn has_ctrl_bytes(raw: [u8]) -> bool {
+    for i in 0..raw.len {
+        let b: u8 = raw[i]
+        if b < ' ' || b == 127u8 || (i + 1u64 < raw.len && is_c1_pair(b, raw[i + 1u64])) { return true }
+    }
+    false
+}
+
+priv fn push_ctrl_esc(mut out: std.bytes.Bytes, b: u8, avail: u64) -> bool {
+    let sc: u8 = if b == '\n' { 110u8 } else if b == '\r' { 114u8 } else if b == '\t' { 116u8 } else { 0u8 }
+    if sc != 0u8 { if avail < 2u64 { return false }; out.push_byte(92u8); out.push_byte(sc); return true }
+    if avail < 4u64 { return false }
+    out.push_byte(92u8); out.push_byte(120u8); out.push_byte(std.enc.hex_digit_lower((b >> 4u8).to_u64())); out.push_byte(std.enc.hex_digit_lower((b & 15u8).to_u64())); true
+}
+
+pub fn push_human_sanitized(raw: [u8], max_bytes: u64, mut out: std.bytes.Bytes) {
+    let _ = push_utf8_sanitized(raw, max_bytes, true, mut out)
+}
+
+pub fn push_human_str(s: str, mut out: std.bytes.Bytes) { let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len); tmp.push_str(s); push_human_sanitized(tmp.view_of(), std.u64.MAX, mut out) }
+
+pub fn human_sanitize_str(s: str) -> str { let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len); push_human_str(s, mut out); bytes_to_str_lossy(out, 0u64, out.len()) }
+
+pub fn push_bytes_human(mut out: std.bytes.Bytes, bytes: u64, si: bool) {
+    let base: u64 = if si { 1000u64 } else { 1024u64 }
+    if bytes < base { out.push_u64(bytes); out.push_str(" B"); return }
+    let div: u64 = base; let u: u64 = 0u64
+    while u < 3u64 && bytes / div >= base { div *= base; u += 1u64 }
+    let extra: u64 = ((bytes % div) * 10u64 + div / 2u64) / div
+    let whole: u64 = bytes / div + extra / 10u64
+    let tenth: u64 = extra % 10u64
+    if whole >= base && u < 3u64 {
+        whole = 1u64; tenth = 0u64; u += 1u64
+    }
+    out.push_u64(whole); out.push_byte(46u8); out.push_u64(tenth); out.push_byte(32u8)
+    let letters: [u8; 4] = [75u8, 77u8, 71u8, 84u8]
+    out.push_byte(letters[u]); if !si { out.push_byte(105u8) }; out.push_byte(66u8)
+}
+
+pub fn format_bytes_str(bytes: u64, si: bool) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    push_bytes_human(mut b, bytes, si); bytes_to_str_lossy(b, 0u64, b.len())
+}
+
+pub fn push_pct(mut out: std.bytes.Bytes, part: u64, total: u64) {
+    if part == 0u64 || total == 0u64 { out.push_bytes(b"  0.0%"); return }
+    let tenths: u64 = scale_ratio(part, total, 1000u64, true)
+    if tenths == 0u64 { out.push_bytes(b"  0.0%"); return }
+    let clamped: u64 = if tenths > 1000u64 { 1000u64 } else { tenths }
+    let w: u64 = clamped / 10u64
+    if w < 10u64 { out.push_str("  ") } else if w < 100u64 { out.push_byte(32u8) }
+    out.push_u64(w); out.push_byte(46u8); out.push_u64(clamped % 10u64); out.push_byte(37u8)
+}
+
+pub fn push_pad_left(mut out: std.bytes.Bytes, text: str, width: u64) {
+    if text.len < width { for _i in 0..(width - text.len) { out.push_byte(32u8) } }
+    out.push_str(text)
+}
+
+pub fn path_sep_in(flavor: std.path.PathFlavor) -> u8 {
+    match flavor { std.path.PathFlavor.Windows => '\\', std.path.PathFlavor.Posix => '/' }
+}
+
+pub fn push_path_sep_if_needed_in(flavor: std.path.PathFlavor, mut out: std.bytes.Bytes) {
+    let n: u64 = out.len()
+    if n == 0u64 { return }
+    if (flavor is std.path.PathFlavor.Windows) && n == 2u64 && out.byte(1u64) == ':' { return }
+    if !std.path.is_sep_in(flavor, out.byte(n - 1u64)) { out.push_byte(path_sep_in(flavor)) }
+}
+
+pub fn push_path_sep_if_needed(mut out: std.bytes.Bytes) {
+    push_path_sep_if_needed_in(std.path.host_flavor(), mut out)
+}
+
+pub fn is_root_path_in(flavor: std.path.PathFlavor, path: str) -> bool {
+    std.path.is_root_in(flavor, path)
+}
+
+pub fn is_root_path(path: str) -> bool {
+    is_root_path_in(std.path.host_flavor(), path)
+}

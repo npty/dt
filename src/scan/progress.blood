@@ -1,0 +1,155 @@
+/// Live counters and cancellation of a running scan. From Blood's `bdu`.
+namespace dt
+
+pub const SLOW_SCAN_INTERVAL_NS: u64 = 2_000_000_000u64
+
+pub const SLOW_SLOT_CAP: u64 = 512u64
+
+pub const CLI_FD_RESERVE: u64 = 4u64
+
+@align(64)
+pub struct WorkerActiveSlot {
+    path: std.bytes.Bytes,
+    entered_ns: u64,
+    active: bool,
+}
+
+priv fn mk_worker_slot(prealloc: bool) -> std.sync.Mutex<WorkerActiveSlot> {
+    let p: std.bytes.Bytes = if prealloc { std.bytes.Bytes.with_capacity(SLOW_SLOT_CAP) } else { std.bytes.Bytes.new() }
+    std.sync.Mutex.new<WorkerActiveSlot>(WorkerActiveSlot { path: p, entered_ns: 0u64, active: false })
+}
+
+pub struct SlowQuad {
+    s0: std.sync.Mutex<WorkerActiveSlot>,
+    s1: std.sync.Mutex<WorkerActiveSlot>,
+    s2: std.sync.Mutex<WorkerActiveSlot>,
+    s3: std.sync.Mutex<WorkerActiveSlot>,
+}
+
+priv fn mk_slow_quad(enabled: bool, base: u64, w: u64) -> SlowQuad {
+    SlowQuad {
+        s0: mk_worker_slot(enabled && w > base),
+        s1: mk_worker_slot(enabled && w > base + 1u64),
+        s2: mk_worker_slot(enabled && w > base + 2u64),
+        s3: mk_worker_slot(enabled && w > base + 3u64),
+    }
+}
+
+priv fn close_slow_quad(move q: SlowQuad) {
+    let SlowQuad { s0, s1, s2, s3 } = move q
+    let _ = std.sync.Mutex.into_inner<WorkerActiveSlot>(move s0)
+    let _ = std.sync.Mutex.into_inner<WorkerActiveSlot>(move s1)
+    let _ = std.sync.Mutex.into_inner<WorkerActiveSlot>(move s2)
+    let _ = std.sync.Mutex.into_inner<WorkerActiveSlot>(move s3)
+}
+
+priv fn quad_slot(q: SlowQuad, sub: u64) -> view std.sync.Mutex<WorkerActiveSlot> {
+    match sub { 0u64 => q.s0, 1u64 => q.s1, 2u64 => q.s2, _ => q.s3 }
+}
+
+@derive(Copy)
+pub struct SlowCfg { enabled: bool, workers: u64, start_ns: u64, interval_ns: u64 }
+
+/// Which folder each worker is in, one cache line apiece.
+pub struct SlowProgress {
+    cfg: SlowCfg,
+    next_report_ns: std.sync.Atomic<u64>,
+    scanned_files: std.sync.Atomic<u64>,
+    scanned_dirs: std.sync.Atomic<u64>,
+    scanned_bytes: std.sync.Atomic<u64>,
+    /// Set on quit or rescan: workers stop before their next folder.
+    cancelled: std.sync.Atomic<u32>,
+    finished: std.sync.Atomic<u32>,
+    q0: SlowQuad,
+    q1: SlowQuad,
+    q2: SlowQuad,
+    q3: SlowQuad,
+    q4: SlowQuad,
+    q5: SlowQuad,
+    q6: SlowQuad,
+    q7: SlowQuad,
+}
+
+priv fn slow_slot(prog: SlowProgress, idx: u64) -> view std.sync.Mutex<WorkerActiveSlot> {
+    let sub: u64 = idx & 3u64
+    match idx >> 2u64 {
+        0u64 => quad_slot(prog.q0, sub), 1u64 => quad_slot(prog.q1, sub),
+        2u64 => quad_slot(prog.q2, sub), 3u64 => quad_slot(prog.q3, sub),
+        4u64 => quad_slot(prog.q4, sub), 5u64 => quad_slot(prog.q5, sub),
+        6u64 => quad_slot(prog.q6, sub), _ => quad_slot(prog.q7, sub),
+    }
+}
+
+pub fn SlowProgress.new(workers: u64, start_ns: u64, interval_ns: u64, enabled: bool) -> SlowProgress {
+    let w: u64 = if workers > walk.MAX_WORKERS { walk.MAX_WORKERS } else { workers }
+    SlowProgress {
+        cfg: SlowCfg { enabled, workers: w, start_ns, interval_ns },
+        next_report_ns: std.sync.Atomic.new<u64>(start_ns + interval_ns),
+        scanned_files: std.sync.Atomic.new<u64>(0u64),
+        scanned_dirs: std.sync.Atomic.new<u64>(0u64),
+        scanned_bytes: std.sync.Atomic.new<u64>(0u64),
+        cancelled: std.sync.Atomic.new<u32>(0u32),
+        finished: std.sync.Atomic.new<u32>(1u32),
+        q0: mk_slow_quad(enabled, 0u64, w),
+        q1: mk_slow_quad(enabled, 4u64, w),
+        q2: mk_slow_quad(enabled, 8u64, w),
+        q3: mk_slow_quad(enabled, 12u64, w),
+        q4: mk_slow_quad(enabled, 16u64, w),
+        q5: mk_slow_quad(enabled, 20u64, w),
+        q6: mk_slow_quad(enabled, 24u64, w),
+        q7: mk_slow_quad(enabled, 28u64, w),
+    }
+}
+
+pub fn SlowProgress.close(move prog: SlowProgress) {
+    let SlowProgress {
+        cfg: _, next_report_ns, scanned_files, scanned_dirs, scanned_bytes, cancelled, finished,
+        q0, q1, q2, q3, q4, q5, q6, q7,
+    } = move prog
+    let _ = std.sync.Atomic.into_inner<u64>(move next_report_ns)
+    let _ = std.sync.Atomic.into_inner<u64>(move scanned_files)
+    let _ = std.sync.Atomic.into_inner<u64>(move scanned_dirs)
+    let _ = std.sync.Atomic.into_inner<u64>(move scanned_bytes)
+    let _ = std.sync.Atomic.into_inner<u32>(move cancelled)
+    let _ = std.sync.Atomic.into_inner<u32>(move finished)
+    close_slow_quad(move q0); close_slow_quad(move q1); close_slow_quad(move q2); close_slow_quad(move q3)
+    close_slow_quad(move q4); close_slow_quad(move q5); close_slow_quad(move q6); close_slow_quad(move q7)
+}
+
+pub fn SlowProgress.add_dir(prog: SlowProgress, files: u64, bytes: u64) {
+    if prog.cfg.enabled {
+        if files > 0u64 { let _ = prog.scanned_files.fetch_add(files, std.sync.Ordering.Relaxed) }
+        if bytes > 0u64 { let _ = prog.scanned_bytes.fetch_add(bytes, std.sync.Ordering.Relaxed) }
+        let _ = prog.scanned_dirs.fetch_add(1u64, std.sync.Ordering.Relaxed)
+    }
+}
+
+/// `(files, folders, bytes)` so far.
+pub fn SlowProgress.live(prog: SlowProgress) -> (u64, u64, u64) {
+    (prog.scanned_files.load(std.sync.Ordering.Relaxed), prog.scanned_dirs.load(std.sync.Ordering.Relaxed), prog.scanned_bytes.load(std.sync.Ordering.Relaxed))
+}
+
+pub fn SlowProgress.cancel(prog: SlowProgress) { prog.cancelled.store(1u32, std.sync.Ordering.Release) }
+
+pub fn SlowProgress.is_cancelled(prog: SlowProgress) -> bool { prog.cancelled.load(std.sync.Ordering.Relaxed) != 0u32 }
+
+pub fn SlowProgress.finish(prog: SlowProgress) { prog.finished.store(1u32, std.sync.Ordering.Release) }
+
+pub fn SlowProgress.set_active(prog: SlowProgress, worker_idx: u64, raw_path: [u8], now_ns: u64) {
+    if !prog.cfg.enabled || worker_idx >= prog.cfg.workers { return }
+    slow_slot(prog, worker_idx).with(|mut sl: WorkerActiveSlot| {
+        sl.path.clear()
+        sl.path.push_bytes(raw_path)
+        sl.entered_ns = now_ns
+        sl.active = true
+    })
+}
+
+pub fn SlowProgress.clear_active(prog: SlowProgress, worker_idx: u64) {
+    if !prog.cfg.enabled || worker_idx >= prog.cfg.workers { return }
+    slow_slot(prog, worker_idx).with(|mut sl: WorkerActiveSlot| {
+        sl.active = false
+        sl.entered_ns = 0u64
+        sl.path.clear()
+    })
+}

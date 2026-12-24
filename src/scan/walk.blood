@@ -1,12 +1,12 @@
-/// Parallel flat-directory stat farm, `walk_dir_into`, root-chain peeling, and walk workers.
-namespace bdu
+/// The parallel folder walk. From Blood's `bdu`.
+namespace dt
 
-/// Bytes one farm read asks the kernel for. A directory listing larger than this arrives in
-/// several chunks; each chunk is split at record boundaries across [[FARM_MAX_WORKERS]] stat
-/// helpers, so the one syscall per entry is what parallelizes, not the read.
+/// Bytes per directory read; big listings are split across stat helpers.
 pub const FARM_BYTES: u64 = 262144u64
+
 pub const FARM_MAX_WORKERS: u64 = 8u64
-/// Smallest slice worth a helper: below this the fork costs more than the stats it saves.
+
+/// Below this, forking costs more than it saves.
 pub const FARM_SLICE_BYTES: u64 = 32768u64
 
 @derive(Copy)
@@ -14,13 +14,10 @@ priv struct FarmEntry {
     priv noff: u32, priv raw_len: u32, priv take_len: u32, priv dtype: u8, priv e: RawEntry,
 }
 
-/// What a stat helper needs to know: the directory's device and whether the sink prints mtimes.
 @derive(Copy)
 priv struct FarmCfg { priv want_mtime: bool, priv cur_dev: u64 }
 
-/// Record-start offsets that cut `buf[0..filled]` into at most `want` nearly equal ranges: a
-/// boundary always lands on a record start, so no helper ever sees half a dirent. `false` when
-/// the chunk does not decode (the caller then reads it serially, which reports the error once).
+/// Cuts the chunk at record boundaries. False when it does not decode.
 priv fn farm_slices(buf: std.bytes.Bytes, filled: u64, want: u64, mut bounds: Vec<u64>) -> bool {
     bounds.clear()
     bounds.push(0u64)
@@ -45,14 +42,11 @@ priv fn farm_slices(buf: std.bytes.Bytes, filled: u64, want: u64, mut bounds: Ve
     true
 }
 
-/// Decodes the records of one already-filled chunk in `[from, to)` — `from` and `to` are record
-/// starts — and stats each one through `dir`. Nothing is counted or emitted here: the reader
-/// keeps one ordered sink stream for the whole directory.
+/// Stats records `[from, to)`; the reader still emits them in order.
 priv struct FarmReq { priv seq: u64, priv seg: std.bytes.Bytes }
+
 priv struct FarmDone { priv seq: u64, priv seg: std.bytes.Bytes, priv entries: Option<Vec<FarmEntry>> }
 
-/// Shared mutex-guarded cursor so every stat worker pulls its own segment instead of waiting on a
-/// producer that might run the fork inline or sit queued under a tight thread budget.
 priv struct FarmPullState {
     priv cur: std.os.DirCursor,
     priv rbuf: std.bytes.Bytes,
@@ -160,8 +154,7 @@ priv fn farm_pipe_worker(
     state: std.sync.Mutex<FarmPullState>,
     permits: std.sync.Channel<u8>, res_ch: std.sync.Channel<Option<FarmDone>>,
 ) needs { std.os.Libc } {
-    // Inline fork fallback runs before `farm_pipe_run` starts draining; exit immediately so the
-    // producer runs the loop itself (never blocking on `permits` before draining `pending`).
+    // An inline fork must return at once or it blocks its own producer.
     if std.perf.thread_id() == producer_tid { return }
     let d: std.os.DirFd = std.os.DirFd.from_raw(raw_fd)
     defer { let _: i32 = std.os.DirFd.into_raw(move d) }
@@ -256,23 +249,14 @@ pub fn walk_dir_into<S: WalkSink>(
     ws.subdir_names.clear(); ws.subdirs.clear()
     sink.begin_dir(job, own_meta)
     let cur_dev: u64 = if own_meta.dev != 0u64 { own_meta.dev } else { root_dev }
-    // A directory whose identity is one of its own ancestors is a cycle. The job carries the whole
-    // root-to-parent chain, so the check is the same whether this worker walked those ancestors or
-    // stole the job from one that did; the parent detects a mount repeat from the entry's stat
-    // before the entry is counted, and this second check covers a volume that stated no inode.
     if own_meta.ino != 0u64 && job.ancestor_has(cur_dev, own_meta.ino) {
         sink.end_dir(job, 0u32, 0u32)
         return (0u64, 0u64)
     }
-    // This directory joins the chain before its entries are read, so the entry guard below sees the
-    // same root-to-here lineage the old worker-local stack held — and every child job cloned from
-    // this one carries it, which is what makes the guard work for a stolen job too.
     if own_meta.ino != 0u64 { walk.DirJob.push_ancestor(mut job, cur_dev, own_meta.ino) }
     if opts.deref && !opts.count_links && job.ticket == 0u32 && own_meta.ino != 0u64 { let _ = ws.deref_seen.take(cur_dev, own_meta.ino) }
     let want_mtime: bool = sink.want_mtime()
-    // A bulk record must carry the mtime when the sink prints one: the TUI, the tree and
-    // `--export` all read it straight from the record, so an `Identity` request would leave every
-    // entry at epoch zero.
+    // The record must carry mtime when the sink wants it.
     let bulk_want: walk.BulkWant = if want_mtime { walk.BulkWant.Metadata } else { walk.BulkWant.Identity }
     let entry_ord: u32 = 0u32; let dir_reg_files: u64 = 0u64; let dir_bytes: u64 = 0u64
     let walk_res: Result<(), i32> = try {
@@ -317,12 +301,7 @@ pub fn walk_dir_into<S: WalkSink>(
     (dir_reg_files, dir_bytes)
 }
 
-/// Drains completed segments in strict `seq` order while pulling and statting segments itself
-/// whenever `permits` has headroom. A permit is only returned once `farm_drain_ready` advances
-/// `next_seq`, so `issue_seq - next_seq <= max_flight` and `pending.len() < max_flight` even when
-/// a single segment stalls. Every worker permit emits exactly one item on unbounded `res_ch`
-/// (`Some(done)` or `None` at EOF), and only actively executing threads take permits, so the
-/// producer completes inline when every fork runs inline or stays queued behind a saturated pool.
+/// Drains segments in order; permits bound how many are in flight.
 priv fn farm_pipe_run<S: WalkSink>(
     opts: ScanOpts, use_fx: bool, fx: [FastExcl], dir: std.os.DirFd, job: walk.DirJob,
     root_dev: u64, cur_dev: u64, cfg: FarmCfg, max_flight: u64,
@@ -432,11 +411,7 @@ priv fn farm_pipe_dir<S: WalkSink>(
     if err_code != 0 { fail std.os.Errno { code: err_code } }
 }
 
-/// Peels a single-seed root (and any single-child wrapper chain) inline on Worker 0 before
-/// allocating `StealShared` or waking sibling worker threads. If `seeds` finishes empty (`0`
-/// branching subdirectories), the entire tree scan completed in one thread with zero `Channel` or
-/// `fork` overhead; otherwise `seeds` holds all `>= 2` branching child `DirJob`s ready to pre-seed
-/// `StealShared.new` before any worker thread parks.
+/// Walks single-child chains inline before waking other workers.
 pub fn peel_root_chain_into<S: WalkSink, H: OpenHook + ?Discard>(
     opts: ScanOpts, root_dev: u64, deadline_ns: u64,
     prog: SlowProgress, hook: H,
@@ -593,13 +568,4 @@ pub fn run_walk_worker_with_hook<S: WalkSink, H: OpenHook + ?Discard>(
     move sink_in: S,
 ) -> (S, Vec<walk.DirJob>) needs { std.tasks.Tasks, std.os.Libc, walk.DarwinBulkSys } {
     run_walk_worker_with_scratch<S, H>(worker_idx, opts, root_dev, pin_budget, sh, prog, hook, move sink_in, move WorkerScratch.new())
-}
-
-pub fn run_walk_worker<S: WalkSink>(
-    worker_idx: u64, opts: ScanOpts, root_dev: u64, pin_budget: u32,
-    sh: (std.sync.Channel<walk.DirJob>, std.sync.Atomic<u64>, std.sync.Atomic<u32>, std.sync.Atomic<u32>, walk.StealConfig),
-    prog: SlowProgress,
-    move sink_in: S,
-) -> (S, Vec<walk.DirJob>) needs { std.tasks.Tasks, std.os.Libc, walk.DarwinBulkSys } {
-    run_walk_worker_with_hook<S, NoOpenHook>(worker_idx, opts, root_dev, pin_budget, sh, prog, NoOpenHook {}, move sink_in)
 }

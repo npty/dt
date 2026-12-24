@@ -1,0 +1,158 @@
+/// What surrounds every view: the header, the tab bar, the footer.
+namespace dt
+
+priv fn paint_tab(mut g: terminal.Grid, x: u64, name: str, total: str, color: u32, open: bool) -> u64 {
+    let label: str = " $name "
+    let tail: str = if total.len > 0u64 { "$total " } else { "" }
+    let w: u64 = label.str_width() + tail.str_width()
+    if x + w <= g.cols {
+        let bg: u32 = if open { color } else { CHROME }
+        put(mut g, x, 1u64, label.str_width(), label, cl_style(if open { DARK } else { MUTED }, bg, open))
+        put(mut g, x + label.str_width(), 1u64, tail.str_width(), tail, cl_style(if open { DARK } else { color }, bg, true))
+    }
+    x + w + 1u64
+}
+
+priv fn tab_totals(c: Cleaner) -> [str; 7] {
+    let models: u64 = 0u64
+    for i in 0..c.models.len() { models = add_sat(models, c.models[i].bytes) }
+    [format_bytes_str(listed_total(c.junk.view_of()), false), format_bytes_str(listed_total(c.big.view_of()), false),
+        format_bytes_str(listed_total(c.apps.view_of()), false), "", format_bytes_str(games_total(c.games.view_of()), false),
+        format_bytes_str(models, false), if c.change > 0i64 { "+${format_bytes_str(c.change.to_u64(), false)}" } else { "" }]
+}
+
+/// In a narrow window only the open tab keeps its size, and then names shorten too.
+priv fn paint_tabs(mut g: terminal.Grid, c: Cleaner) {
+    band(mut g, 1u64, cl_style(MUTED, BASE, false))
+    let long: [str; 7] = ["1 Cleanable", "2 Big & old", "3 Apps", "4 Folders", "5 Games", "6 Models", "7 Grown"]
+    let short: [str; 7] = ["1 Clean", "2 Big", "3 Apps", "4 Folders", "5 Games", "6 Models", "7 Grown"]
+    let totals: [str; 7] = tab_totals(c)
+    let every: u64 = 6u64
+    let open_only: u64 = 6u64
+    for i in 0..7u64 {
+        let total_w: u64 = if totals[i].len > 0u64 { totals[i].str_width() + 1u64 } else { 0u64 }
+        every += long[i].str_width() + 2u64 + total_w
+        open_only += long[i].str_width() + 2u64 + (if c.tab == TABS[i] { total_w } else { 0u64 })
+    }
+    let x: u64 = 0u64
+    for i in 0..7u64 {
+        let open: bool = c.tab == TABS[i]
+        let total: str = if every <= g.cols || open { totals[i].clone() } else { "" }
+        let name: str = if open_only <= g.cols { long[i].clone() } else { short[i].clone() }
+        x = paint_tab(mut g, x, name, total, accent(TABS[i]), open)
+    }
+}
+
+priv fn paint_hints(mut g: terminal.Grid, keys: [str], what: [str]) {
+    let y: u64 = g.rows - 1u64
+    let x: u64 = 1u64
+    for i in 0..keys.len {
+        let k: u64 = keys[i].str_width()
+        let d: u64 = what[i].str_width()
+        if x + k + 1u64 + d > g.cols { break }
+        put(mut g, x, y, k, keys[i], cl_style(AMBER, CHROME, true))
+        put(mut g, x + k + 1u64, y, d, what[i], cl_style(MUTED, CHROME, false))
+        x += k + d + 4u64
+    }
+}
+
+priv fn paint_keys(mut g: terminal.Grid, tab: Tab) {
+    match tab {
+        Tab.Cleanable => paint_hints(mut g, ["space", "f", "d", "u", "r", "?", "q"], ["mark", "type", "trash", "undo", "rescan", "keys", "quit"]),
+        Tab.Big | Tab.Apps => paint_hints(mut g, ["space", "d", "u", "r", "?", "q"], ["mark", "trash", "undo", "rescan", "keys", "quit"]),
+        Tab.Folders => paint_hints(mut g, ["enter", "h", "f", "d", "u", "?", "q"], ["open", "back", "type", "trash", "undo", "keys", "quit"]),
+        Tab.Games => paint_hints(mut g, ["space", "r", "?", "q"], ["how to uninstall", "rescan", "keys", "quit"]),
+        Tab.Models => paint_hints(mut g, ["enter", "r", "?", "q"], ["how to remove", "rescan", "keys", "quit"]),
+        Tab.Grown => paint_hints(mut g, ["enter", "r", "?", "q"], ["open folder", "rescan", "keys", "quit"]),
+    }
+}
+
+priv fn paint_preview_keys(mut g: terminal.Grid, tab: Tab) {
+    if tab == Tab.Cleanable { paint_hints(mut g, ["1-7", "j k", "f", "?", "q"], ["switch view", "move", "type", "keys", "quit"]) }
+    else { paint_hints(mut g, ["1-7", "j k", "?", "q"], ["switch view", "move", "keys", "quit"]) }
+}
+
+priv fn too_small(mut g: terminal.Grid) -> bool {
+    if g.rows >= 5u64 && g.cols >= 40u64 { return false }
+    put(mut g, 0u64, 0u64, g.cols, "window too small", cl_style(INK, BASE, false))
+    true
+}
+
+priv fn paint_brand(mut g: terminal.Grid) { put(mut g, 0u64, 0u64, 4u64, " dt ", cl_style(DARK, TEAL, true)) }
+
+priv fn paint_blank(mut g: terminal.Grid) {
+    for y in 2..(g.rows - 1u64) { band(mut g, y, cl_style(INK, BASE, false)) }
+    band(mut g, 0u64, cl_style(INK, CHROME, true))
+    paint_brand(mut g)
+}
+
+priv fn paint_chrome(mut g: terminal.Grid, c: Cleaner, filtering: str, preview: bool) {
+    paint_tabs(mut g, c)
+    let foot: u64 = g.rows - 1u64
+    band(mut g, foot, cl_style(MUTED, CHROME, false))
+    if filtering.len > 0u64 { put(mut g, 0u64, foot, g.cols, filtering, cl_style(INK, CHROME, false)) }
+    else if c.status.len > 0u64 { put(mut g, 0u64, foot, g.cols, " ${human_sanitize_str(c.status)}", cl_style(AMBER, CHROME, true)) }
+    else if preview { paint_preview_keys(mut g, c.tab) }
+    else { paint_keys(mut g, c.tab) }
+    if c.dialog != Dialog.None && g.rows >= DIALOG_MIN_ROWS && g.cols >= DIALOG_MIN_COLS { paint_dialog(mut g, c) }
+}
+
+/// The saved lists, with a badge showing that a new scan is running behind them.
+pub fn paint_preview(mut g: terminal.Grid, c: Cleaner, home: str, tick: u64, files: u64) {
+    if too_small(mut g) { return }
+    paint_blank(mut g)
+    let spin: [str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+    let badge: str = " ${spin[tick % 10u64]} refreshing · ${grouped(files)} files "
+    let at: u64 = if g.cols > badge.str_width() { g.cols - badge.str_width() } else { 0u64 }
+    if c.cached is .Some(cached) {
+        if at > 8u64 {
+            put(mut g, 7u64, 0u64, at - 8u64, "${human_sanitize_str(cached.root)}  ·  ${format_bytes_str(cached.total, false)}  ·  as of ${age_text(cached.age)}", cl_style(INK, CHROME, false))
+        }
+    }
+    put(mut g, at, 0u64, badge.str_width(), badge, cl_style(DARK, AMBER, true))
+    if c.tab == Tab.Folders { put(mut g, 2u64, 3u64, g.cols - 2u64, "Folders appear when the refresh finishes.", cl_style(MUTED, BASE, false)) }
+    else { paint_lists(mut g, c, home) }
+    paint_chrome(mut g, c, "", true)
+}
+
+priv fn paint_list_header(mut g: terminal.Grid, c: Cleaner, tree: Tree) {
+    let (n, bytes) = match c.tab {
+        Tab.Cleanable => marked_total(c.junk.view_of(), c.kind), Tab.Big => marked_total(c.big.view_of(), ""),
+        Tab.Apps => marked_total(c.apps.view_of(), ""), Tab.Folders | Tab.Games | Tab.Models | Tab.Grown => (0u64, 0u64),
+    }
+    // Marks the filter hides are counted apart: `d` leaves them alone.
+    let hidden: u64 = if c.tab == Tab.Cleanable { let (all, _) = marked_total(c.junk.view_of(), ""); all - n } else { 0u64 }
+    let marked: str = if c.tab == Tab.Games || c.tab == Tab.Models || c.tab == Tab.Grown { " view only " }
+        else if n > 0u64 { " ✓ $n marked · ${format_bytes_str(bytes, false)} " } else { " nothing marked " }
+    let marked: str = if hidden > 0u64 && g.cols >= 80u64 { "$marked· $hidden hidden " } else { marked }
+    let at: u64 = g.cols - marked.str_width()
+    put(mut g, 7u64, 0u64, at - 8u64, "${human_sanitize_str(tree.root_path)}  ·  ${format_bytes_str(tree.bytes_of(ROOT_ID, false), false)} scanned", cl_style(INK, CHROME, false))
+    put(mut g, at, 0u64, marked.str_width(), marked, if n > 0u64 { cl_style(DARK, AMBER, true) } else { cl_style(MUTED, CHROME, false) })
+}
+
+pub fn paint_cleaner(mut g: terminal.Grid, c: Cleaner, tree: Tree, br: BrowserState, stats: ScanStats, home: str, mut scratch: std.bytes.Bytes) {
+    if too_small(mut g) { return }
+    if c.tab == Tab.Folders {
+        paint_browser(mut g, tree, br, stats, mut scratch)
+        paint_brand(mut g)
+    } else {
+        paint_blank(mut g)
+        paint_list_header(mut g, c, tree)
+        paint_lists(mut g, c, home)
+    }
+    let filtering: str = if br.modal is Modal.Filter && c.tab == Tab.Folders { " /${br.filter}▏ (Enter keep · Esc clear)" } else { "" }
+    paint_chrome(mut g, c, filtering, false)
+}
+
+priv fn paint_lists(mut g: terminal.Grid, c: Cleaner, home: str) {
+    match c.tab {
+        Tab.Cleanable => paint_list(mut g, c, c.junk.view_of(), home,
+            if c.kind.len > 0u64 { "✓ Nothing left of this type. Esc shows all." } else { "✓ Nothing rebuildable or stale found here." }),
+        Tab.Big => paint_list(mut g, c, c.big.view_of(), home, "✓ No large files untouched for 6 months."),
+        Tab.Apps => paint_list(mut g, c, c.apps.view_of(), home, "✓ No apps unused for 6 months."),
+        Tab.Games => paint_games(mut g, c),
+        Tab.Models => paint_models(mut g, c),
+        Tab.Grown => paint_grown(mut g, c, home),
+        Tab.Folders => (),
+    }
+}
