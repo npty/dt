@@ -35,19 +35,29 @@ Also:
 - Plain-text report for scripts: `dt --report`.
 - Undo with `u`.
 
-## Prerequisites
+## Install
+
+Paste this into Terminal. It needs a Mac with Apple silicon and macOS 15 or later.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/npty/dt/main/scripts/install.sh | sh
+```
+
+It downloads the latest [release](https://github.com/npty/dt/releases), checks it and puts one
+file in `~/.local/bin`. [Read the script](scripts/install.sh) before you run it, if you like. Then
+start `dt` with `~/.local/bin/dt`.
+
+`dt` uses 24-bit colour: Terminal on macOS 26 or later, iTerm2 and Ghostty show it properly.
+
+### Build from source
 
 | Need | Why | How |
 |---|---|---|
-| macOS on Apple silicon | `dt` uses macOS file system and Spotlight calls. Intel is untested. | |
 | Xcode Command Line Tools | `git`, `make`, `clang`, `python3` | `xcode-select --install` |
 | About 500 MB free | Blood toolchain, packages and build cache | |
-| A terminal with 24-bit colour | Terminal (macOS 26 or later), iTerm2, Ghostty, ... | |
 
 The first build downloads the Blood toolchain (v0.0.19) into `.toolchain/` and fetches its packages.
 Nothing is installed system-wide; Blood also keeps a small cache in `~/.cache/blood`.
-
-## Install
 
 ```sh
 git clone https://github.com/npty/dt.git
@@ -64,7 +74,11 @@ echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc
 To scan everything, give your terminal **Full Disk Access** (System Settings › Privacy &
 Security). Without it, protected folders are reported as unreadable.
 
-`make uninstall` removes `dt` and its saved lists.
+To remove `dt` and its saved lists:
+
+```sh
+rm -rf ~/.local/bin/dt ~/Library/Caches/dt
+```
 
 ## Usage
 

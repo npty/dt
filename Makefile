@@ -2,7 +2,7 @@
 BLOOD = ../.toolchain/toolchains/v0.0.19/blood
 PREFIX ?= $(HOME)/.local/bin
 
-.PHONY: help toolchain build test lint e2e check run install uninstall demo clean
+.PHONY: help toolchain build test lint e2e check run install uninstall dist demo clean
 
 help: ## List the targets
 	@grep -E '^[a-z0-9]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  make %-10s %s\n", $$1, $$2}'
@@ -39,8 +39,13 @@ uninstall: ## Remove dt and its saved lists
 	rm -f "$(PREFIX)/dt"
 	rm -rf "$(HOME)/Library/Caches/dt"
 
+dist: build ## Package the release download into dist/
+	@rm -rf dist && mkdir -p dist
+	tar -czf dist/dt-macos-arm64.tar.gz -C bin dt -C .. LICENSE
+	cd dist && shasum -a 256 dt-macos-arm64.tar.gz > dt-macos-arm64.tar.gz.sha256
+
 demo: build ## Re-record the screenshots and demo GIF (needs ffmpeg)
 	python3 -I scripts/demo.py bin/dt docs/media
 
 clean: ## Remove build output and caches
-	rm -rf bin src/.blood
+	rm -rf bin dist src/.blood

@@ -1,0 +1,55 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: make check
+      - run: make dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  # Installs the package as a user would, on the oldest and newest supported macOS.
+  verify:
+    needs: build
+    strategy:
+      matrix:
+        os: [macos-15, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+      - run: DT_BASE_URL="file://$PWD/dist" PREFIX="$RUNNER_TEMP/bin" sh scripts/install.sh
+      - run: test "v$("$RUNNER_TEMP/bin/dt" --version | cut -d' ' -f2)" = "$GITHUB_REF_NAME"
+      - run: python3 -I scripts/e2e.py "$RUNNER_TEMP/bin/dt"
+
+  publish:
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+      - run: >
+          gh release create "$GITHUB_REF_NAME" dist/*
+          --repo "$GITHUB_REPOSITORY" --verify-tag --title "dt $GITHUB_REF_NAME"
+          --notes "Apple silicon, macOS 15 or later. Install command: see the README."
+        env:
+          GH_TOKEN: ${{ github.token }}

@@ -1,4 +1,5 @@
 /.toolchain/
 /bin/
+/dist/
 .blood/
 .DS_Store
