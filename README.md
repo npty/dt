@@ -50,7 +50,7 @@ installed on your system.
 ## Install
 
 ```sh
-git clone <repository-url> dt
+git clone https://github.com/npty/dt.git
 cd dt
 make install          # builds and copies dt to ~/.local/bin
 ```
