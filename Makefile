@@ -7,8 +7,9 @@ PREFIX ?= $(HOME)/.local/bin
 help: ## List the targets
 	@grep -E '^[a-z0-9]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  make %-10s %s\n", $$1, $$2}'
 
-toolchain: ## Fetch the pinned Blood toolchain into .toolchain/
+toolchain: ## Fetch the pinned Blood toolchain and packages
 	@sh scripts/setup-toolchain.sh
+	@cd src && $(BLOOD) pkg fetch
 
 build: toolchain ## Release build at bin/dt
 	@mkdir -p bin

@@ -41,11 +41,11 @@ Also:
 |---|---|---|
 | macOS on Apple silicon | `dt` uses macOS file system and Spotlight calls. Intel is untested. | |
 | Xcode Command Line Tools | `git`, `make`, `clang`, `python3` | `xcode-select --install` |
-| About 500 MB free | Blood toolchain and build cache, inside this folder | |
+| About 500 MB free | Blood toolchain, packages and build cache | |
 | A terminal with 24-bit colour | Terminal (macOS 26 or later), iTerm2, Ghostty, ... | |
 
-The Blood toolchain (v0.0.19) is downloaded into `.toolchain/` on first build. Nothing else is
-installed on your system.
+The first build downloads the Blood toolchain (v0.0.19) into `.toolchain/` and fetches its packages.
+Nothing is installed system-wide; Blood also keeps a small cache in `~/.cache/blood`.
 
 ## Install
 
